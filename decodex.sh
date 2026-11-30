@@ -5,12 +5,13 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: bash decodex.sh [--diagnose] [--app PATH] [--include-main-apps]
+Usage: bash decodex.sh [--diagnose] [--verbose] [--app PATH] [--include-main-apps]
                       [--main-app PATH ...]
 
 By default, target only Computer Use and its helpers. Ask once before
 resetting Accessibility, Screen Recording, and Automation decisions.
 --diagnose     List bundle identities only; change nothing.
+--verbose      Show original reset command output for every service.
 --app PATH     Discover bundles inside a specific Computer Use .app.
 --include-main-apps  Also discover and target the main ChatGPT/Codex apps.
 --main-app PATH  Add a main app path; repeatable; implies --include-main-apps.
@@ -34,6 +35,7 @@ Default run: reset permissions for Computer Use and its helpers only.
 Optional parameters for another run:
   --include-main-apps  Also reset permissions for ChatGPT/Codex.
   --diagnose           Preview targets without changing permissions.
+  --verbose            Show original reset command output for every service.
   --app PATH           Use a different Computer Use installation.
   --main-app PATH      Add a main app path (implies --include-main-apps).
   --help               Show full usage.
@@ -43,6 +45,7 @@ EOF
 fi
 
 diagnose=0
+verbose=0
 explicit_app=0
 include_main_apps=0
 main_apps=()
@@ -50,6 +53,7 @@ app_path="${CODEX_HOME:-$HOME/.codex}/computer-use/Codex Computer Use.app"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --diagnose) diagnose=1 ;;
+    --verbose) verbose=1 ;;
     --include-main-apps) include_main_apps=1 ;;
     --app|--main-app)
       option=$1
@@ -77,6 +81,7 @@ done
 # Nested symlinks are deliberately not followed outside the installation.
 discovery_file=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/decodex.XXXXXX")
 trap '/bin/rm -f "$discovery_file"' EXIT
+required_roots=()
 
 add_root() {
   local root=$1
@@ -89,6 +94,7 @@ add_root() {
     echo "Could not resolve the application path: $root" >&2; exit 1;
   }
   printf '%s\0' "$root" >> "$discovery_file"
+  required_roots+=("$root")
   if [ "$include_helpers" -eq 1 ]; then
     if ! /usr/bin/find "$root" -mindepth 1 -type d \( -name '*.app' -o -name '*.xpc' \) -print0 >> "$discovery_file"; then
       echo 'Could not completely discover Computer Use components. No permissions were reset.' >&2
@@ -113,6 +119,9 @@ if [ "$include_main_apps" -eq 1 ]; then
       fi
     done
   done
+  if [ "${#main_apps[@]}" -eq 0 ]; then
+    echo 'No main ChatGPT/Codex apps found in /Applications or ~/Applications. Only Computer Use components will be targeted, if available.' >&2
+  fi
 fi
 for main_app in "${main_apps[@]+${main_apps[@]}}"; do
   add_root "$main_app" 0
@@ -120,9 +129,20 @@ done
 
 ids=()
 paths=()
+skipped=0
 while IFS= read -r -d '' bundle; do
-  id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle/Contents/Info.plist" 2>/dev/null) || continue
-  [[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || continue
+  if ! id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle/Contents/Info.plist" 2>/dev/null) ||
+      ! [[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    for required in "${required_roots[@]+${required_roots[@]}}"; do
+      if [ "$required" = "$bundle" ]; then
+        printf 'Cannot read a valid bundle ID for required app: %s\nNo permissions were reset.\n' "$bundle" >&2
+        exit 1
+      fi
+    done
+    printf 'Skipped helper (missing, unreadable, or invalid bundle ID): %s\n' "$bundle" >&2
+    skipped=$((skipped+1))
+    continue
+  fi
   duplicate=0
   for existing in "${ids[@]+${ids[@]}}"; do
     [ "$existing" != "$id" ] || duplicate=1
@@ -138,6 +158,7 @@ for ((i=0; i<${#ids[@]}; i++)); do
   printf '\n  %d) %s\n     %s\n' "$((i+1))" "${ids[$i]}" "${paths[$i]}"
 done
 printf '\nServices: Accessibility, ScreenCapture (Screen Recording), AppleEvents (Automation)\n'
+[ "$skipped" -eq 0 ] || printf 'Skipped %d helper(s) with unusable bundle metadata; see the paths above.\n' "$skipped"
 [ "$diagnose" -eq 0 ] || exit 0
 [ -t 0 ] || { echo 'Interactive terminal required. Use --diagnose for discovery.' >&2; exit 1; }
 
@@ -151,21 +172,50 @@ services=(Accessibility ScreenCapture AppleEvents)
 successes=0
 failures=0
 not_found=0
-for id in "${ids[@]}"; do
+printf '\nComponent results:\n'
+for ((i=0; i<${#ids[@]}; i++)); do
+  id=${ids[$i]}
+  component=${paths[$i]##*/}
+  component=${component%.app}
+  component=${component%.xpc}
+  component_successes=0
+  component_not_found=0
+  component_other_failures=0
+  details=()
   for service in "${services[@]}"; do
-    printf '\nResetting %s for %s\n' "$service" "$id"
     if reset_output=$(LC_ALL=C /usr/bin/tccutil reset "$service" "$id" 2>&1); then
-      [ -z "$reset_output" ] || printf '%s\n' "$reset_output"
+      details+=("$service: succeeded" "$reset_output")
       successes=$((successes+1))
+      component_successes=$((component_successes+1))
     else
-      [ -z "$reset_output" ] || printf '%s\n' "$reset_output" >&2
+      details+=("$service: failed" "$reset_output")
       failures=$((failures+1))
       case "$reset_output" in
-        *'No such bundle identifier'*) not_found=$((not_found+1)) ;;
+        *'No such bundle identifier'*)
+          not_found=$((not_found+1))
+          component_not_found=$((component_not_found+1)) ;;
+        *) component_other_failures=$((component_other_failures+1)) ;;
       esac
-      printf 'Reset failed: %s / %s\n' "$service" "$id" >&2
     fi
   done
+  printf '  %s [%s]: %d succeeded, %d failed' "$component" "$id" "$component_successes" "$((component_not_found+component_other_failures))"
+  [ "$component_not_found" -eq 0 ] || printf '; %d bundle ID not recognized' "$component_not_found"
+  if [ "$component_other_failures" -eq 1 ]; then
+    printf '; 1 other error'
+  elif [ "$component_other_failures" -gt 1 ]; then
+    printf '; %d other errors' "$component_other_failures"
+  fi
+  printf '\n'
+  if [ "$verbose" -eq 1 ]; then
+    for ((d=0; d<${#details[@]}; d+=2)); do
+      printf '    %s\n' "${details[$d]}"
+      if [ -n "${details[$((d+1))]}" ]; then
+        while IFS= read -r line; do
+          printf '      %s\n' "$line"
+        done <<< "${details[$((d+1))]}"
+      fi
+    done
+  fi
 done
 printf '\nReset summary: %d succeeded, %d failed (%d attempted).\n' "$successes" "$failures" "$((successes+failures))"
 if [ "$not_found" -gt 0 ]; then
@@ -174,8 +224,9 @@ if [ "$not_found" -gt 0 ]; then
 fi
 other_failures=$((failures-not_found))
 if [ "$other_failures" -gt 0 ]; then
-  printf '\n%d reset(s) failed for other reasons; review the errors above.\n' "$other_failures" >&2
+  printf '\n%d reset(s) failed for other reasons.\n' "$other_failures" >&2
 fi
+[ "$failures" -eq 0 ] || [ "$verbose" -eq 1 ] || printf 'Original reset command output is available by running again with --verbose.\n'
 if [ "$successes" -gt 0 ]; then
   printf '\nThe %d successful reset(s) completed. macOS may request permission again on next use.\n' "$successes"
 fi

@@ -34,6 +34,8 @@ It reads bundle IDs from metadata rather than guessing them from app names, comb
 
 With main apps enabled, the script works with either type of installation alone. A missing default Computer Use runtime is reported and skipped; the script never falls back to main apps without opt-in. If no valid identities are found, it exits without resetting anything. An invalid explicitly supplied path is an error, even if other apps were discovered.
 
+If `--include-main-apps` finds neither a standard main app nor an explicitly supplied main-app path, it says that only Computer Use components will be targeted, if available. Required root applications must have readable, valid bundle IDs; otherwise discovery stops before confirmation and no permissions are reset. Nested helpers with missing, unreadable, or invalid IDs are listed as skipped, with a skipped-helper count.
+
 It asks for one confirmation before resetting all three services for every listed identity:
 
 - Accessibility (`Accessibility`)
@@ -62,6 +64,14 @@ bash decodex.sh --main-app "/Volumes/Apps/ChatGPT.app" --main-app "/path/to/Code
 
 You can combine these options with `--diagnose` to preview every target.
 
+Reset results are grouped by component, with successful and failed service counts and a distinction between unrecognized bundle IDs and other errors. To also show the original command output for each service, use:
+
+```bash
+bash decodex.sh --verbose
+```
+
+`--verbose` can be combined with the other options and still uses one confirmation. Running again with it attempts the resets again; it does not retrieve output from an earlier run.
+
 Relative paths, paths ending in `/.`, and symlinks to the root application are resolved before discovery. Nested symlinks are not followed. If directory traversal fails, the script stops before confirmation and resets nothing.
 
 Run `bash decodex.sh --help` for all options.
@@ -70,11 +80,11 @@ Run `bash decodex.sh --help` for all options.
 
 The script uses macOS `tccutil reset` with a specific service and bundle ID. It forgets stored allow **and deny** decisions. It does not grant access, explicitly toggle System Settings switches, or prevent Codex from requesting permission again. macOS may prompt again the next time the component requests access.
 
-Quit Computer Use before resetting. If including main apps, quit ChatGPT/Codex too. Restart them afterward if necessary. The script reports individual reset failures and returns a nonzero exit status if any reset fails. Resetting the main app's permissions can also affect features outside Computer Use, such as screenshots and Work with Apps.
+Quit Computer Use before resetting. If including main apps, quit ChatGPT/Codex too. Restart them afterward if necessary. The script reports failures by component and returns a nonzero exit status if any reset fails. Resetting the main app's permissions can also affect features outside Computer Use, such as screenshots and Work with Apps.
 
 Every completed reset run ends with counts of successful, failed, and attempted resets, for example: `Reset summary: 3 succeeded, 9 failed (12 attempted).` Each count represents one service/bundle-ID pair, based on the reset command's exit status; a successful command does not prove a permission had previously been granted.
 
-If `tccutil` reports “No such bundle identifier,” the summary explains how many failed resets targeted IDs macOS could not find. A helper can exist on disk without macOS recognizing its ID for permission resets. Other failures are counted separately and retain their original error messages. Successful resets are still reported when other attempts fail.
+If `tccutil` reports “No such bundle identifier,” the summary explains how many failed resets targeted IDs macOS could not find. A helper can exist on disk without macOS recognizing its ID for permission resets. Other failures are counted separately. Original error messages are shown with `--verbose`. Successful resets are still reported when other attempts fail. Skipped helpers are reported separately from attempted resets and are not counted as successes or failures.
 
 ## Current limitations
 

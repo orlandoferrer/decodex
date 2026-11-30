@@ -38,7 +38,10 @@ class DecodexTests(unittest.TestCase):
             '  printf \'tccutil: No such bundle identifier "%s"\\n\' "$3" >&2\n'
             '  exit 1\n'
             'fi\n'
-            'if [ "${FAIL_SERVICE:-}" = "$2" ] || [ "${FAIL_SERVICE:-}" = "*" ]; then exit 1; fi\n'
+            'if [ "${FAIL_SERVICE:-}" = "$2" ] || [ "${FAIL_SERVICE:-}" = "*" ]; then\n'
+            '  printf "tccutil: permission denied\\nAdditional error details\\n" >&2\n'
+            '  exit 1\n'
+            'fi\n'
         )
         mock.chmod(0o755)
         source = (Path(__file__).resolve().parents[1] / "decodex.sh").read_text()
@@ -96,6 +99,10 @@ class DecodexTests(unittest.TestCase):
         self.assertNotIn("invalid id", result.stdout)
         self.assertIn("AppleEvents (Automation)", result.stdout)
         self.assertNotIn("Optional parameters for another run:", result.stdout)
+        self.assertIn("Skipped helper", result.stderr)
+        self.assertIn("Invalid.app", result.stderr)
+        self.assertIn("Missing.app", result.stderr)
+        self.assertIn("Skipped 2 helper(s)", result.stdout)
         self.assertEqual(self.resets(), [])
 
     def test_one_confirmation_resets_all_components_and_services(self):
@@ -112,6 +119,8 @@ class DecodexTests(unittest.TestCase):
         self.assertEqual(set(self.resets()), expected)
         self.assertEqual(len(self.resets()), 9)
         self.assertIn("Reset summary: 9 succeeded, 0 failed (9 attempted).", result.stdout)
+        self.assertIn("Codex Computer Use [com.example.computeruse]: 3 succeeded, 0 failed", result.stdout)
+        self.assertIn("Worker [com.example.worker]: 3 succeeded, 0 failed", result.stdout)
         self.assertEqual(result.stderr.count("[y/N]"), 1)
         self.assertNotIn("Select identity", result.stdout + result.stderr)
 
@@ -135,7 +144,10 @@ class DecodexTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(len(self.resets()), 9)
         self.assertIn("Reset summary: 6 succeeded, 3 failed (9 attempted).", result.stdout)
-        self.assertIn("review the errors above", result.stderr)
+        self.assertEqual((result.stdout + result.stderr).count("running again with --verbose"), 1)
+        self.assertNotIn("use --verbose", result.stderr)
+        self.assertIn("; 1 other error\n", result.stdout)
+        self.assertNotIn("1 other errors", result.stdout)
         self.assertIn("3 reset(s) failed for other reasons", result.stderr)
         self.assertNotIn("macOS could not find", result.stdout)
 
@@ -146,7 +158,9 @@ class DecodexTests(unittest.TestCase):
         self.assertIn("3 failed reset(s) targeted bundle IDs that macOS could not find", result.stdout)
         self.assertIn("Those reset attempts did not complete", result.stdout)
         self.assertIn("The 6 successful reset(s) completed", result.stdout)
-        self.assertIn('No such bundle identifier "com.example.client"', result.stderr)
+        self.assertIn("3 bundle ID not recognized", result.stdout)
+        self.assertNotIn('tccutil: No such bundle identifier', result.stdout + result.stderr)
+        self.assertIn("running again with --verbose", result.stdout)
         self.assertNotIn("failed for other reasons", result.stderr)
 
     def test_missing_bundle_and_other_failures_are_counted_separately(self):
@@ -157,6 +171,22 @@ class DecodexTests(unittest.TestCase):
         self.assertIn("Reset summary: 4 succeeded, 5 failed (9 attempted).", result.stdout)
         self.assertIn("3 failed reset(s) targeted bundle IDs that macOS could not find", result.stdout)
         self.assertIn("2 reset(s) failed for other reasons", result.stderr)
+
+    def test_verbose_preserves_original_errors_and_service_results(self):
+        result = self.run_script("--verbose", reply="y\n", missing_id="com.example.client",
+                                 fail_service="AppleEvents")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(len(self.resets()), 9)
+        self.assertIn("Component results:", result.stdout)
+        self.assertIn('tccutil: No such bundle identifier "com.example.client"', result.stdout)
+        self.assertIn("tccutil: permission denied", result.stdout)
+        self.assertIn("Accessibility: succeeded", result.stdout)
+        self.assertIn("AppleEvents: failed", result.stdout)
+        self.assertEqual(result.stderr.count("[y/N]"), 1)
+        self.assertNotIn("running again with --verbose", result.stdout)
+        self.assertNotIn("use --verbose", result.stdout + result.stderr)
+        self.assertIn("    AppleEvents: failed\n      tccutil: permission denied\n      Additional error details\n",
+                      result.stdout)
 
     def test_summary_reports_zero_successes_when_all_resets_fail(self):
         result = self.run_script(reply="y\n", fail_service="*")
@@ -171,12 +201,45 @@ class DecodexTests(unittest.TestCase):
         self.assertIn("Unknown option: --automation", result.stderr)
         self.assertEqual(self.resets(), [])
 
-    def test_no_valid_identities_fails_without_reset(self):
+    def test_invalid_explicit_computer_use_id_fails_without_reset(self):
         empty = self.root / "Empty.app"
         self.bundle(empty, "invalid id")
         result = self.run_script("--app", str(empty), reply="y\n")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("No bundle identifiers found", result.stderr)
+        self.assertIn("Cannot read a valid bundle ID for required app", result.stderr)
+        self.assertNotIn("[y/N]", result.stderr)
+        self.assertEqual(self.resets(), [])
+
+    def test_missing_id_in_explicit_main_app_stops_before_resets(self):
+        main = self.root / "Main.app"
+        self.bundle(main, "com.example.main")
+        with (main / "Contents" / "Info.plist").open("wb") as stream:
+            plistlib.dump({"CFBundleName": "No bundle ID"}, stream)
+        result = self.run_script("--main-app", str(main), reply="y\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Cannot read a valid bundle ID for required app", result.stderr)
+        self.assertIn(str(main), result.stderr)
+        self.assertNotIn("[y/N]", result.stderr)
+        self.assertEqual(self.resets(), [])
+
+    def test_unreadable_default_root_metadata_stops_before_resets(self):
+        metadata = self.app / "Contents" / "Info.plist"
+        self.addCleanup(metadata.chmod, 0o644)
+        metadata.chmod(0)
+        result = self.run_script(reply="y\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Cannot read a valid bundle ID for required app", result.stderr)
+        self.assertNotIn("[y/N]", result.stderr)
+        self.assertEqual(self.resets(), [])
+
+    def test_invalid_automatically_found_main_app_id_stops_before_resets(self):
+        chatgpt, _ = self.install_main_apps()
+        with (chatgpt / "Contents" / "Info.plist").open("wb") as stream:
+            plistlib.dump({"CFBundleIdentifier": "invalid id"}, stream)
+        result = self.run_script("--include-main-apps", reply="y\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Cannot read a valid bundle ID for required app", result.stderr)
+        self.assertNotIn("[y/N]", result.stderr)
         self.assertEqual(self.resets(), [])
 
     def test_traversal_failure_stops_before_confirmation_or_resets(self):
@@ -250,6 +313,22 @@ class DecodexTests(unittest.TestCase):
             for identifier in expected_ids
         })
         self.assertEqual(len(self.resets()), 15)
+        self.assertNotIn("No main ChatGPT/Codex apps found", result.stderr)
+
+    def test_missing_requested_main_apps_is_reported_before_confirmation(self):
+        result = self.run_script("--include-main-apps", reply="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("No main ChatGPT/Codex apps found", result.stderr)
+        self.assertIn("Only Computer Use components will be targeted", result.stderr)
+        self.assertLess(result.stderr.index("No main ChatGPT/Codex apps found"),
+                        result.stderr.index("[y/N]"))
+        self.assertEqual(len(self.resets()), 9)
+
+    def test_missing_requested_main_apps_is_reported_in_diagnose(self):
+        result = self.run_script("--include-main-apps", "--diagnose")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("No main ChatGPT/Codex apps found", result.stderr)
+        self.assertEqual(self.resets(), [])
 
     def test_main_apps_are_listed_in_diagnose_without_resets(self):
         self.install_main_apps()
