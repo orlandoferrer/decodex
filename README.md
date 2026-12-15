@@ -1,13 +1,13 @@
 # decodex
 
-A Bash script for removing stored macOS permission decisions for Codex Computer Use and its helpers, with optional support for the main ChatGPT/Codex apps. Run it to make macOS forget the discovered bundles' authorizations.
+Decodex resets macOS permission decisions for Computer Use and Skydive after a session. It includes their helpers by default. Resetting the main ChatGPT/Codex apps requires an explicit option.
 
 This is an early version. Discovery and the interaction flow still need refinement.
 
 ## Requirements
 
 - macOS, with its included Bash 3.2 and command-line tools.
-- An installed Codex Computer Use runtime, or a ChatGPT/Codex app with the main-app option enabled.
+- Computer Use, Skydive, or a ChatGPT/Codex app with the main-app option enabled.
 - Run as your normal logged-in user, without `sudo`.
 
 No additional packages are required.
@@ -22,7 +22,12 @@ bash decodex.sh
 
 Running without arguments also displays a reminder of optional parameters for a later run, including `--include-main-apps` and `--diagnose`.
 
-By default, the script discovers only `Codex Computer Use.app` under `${CODEX_HOME:-$HOME/.codex}/computer-use/`, including its nested `.app` and `.xpc` bundles. Main ChatGPT/Codex apps are excluded.
+By default, decodex checks the following locations.
+
+- **Computer Use** — `${CODEX_HOME:-$HOME/.codex}/computer-use/Codex Computer Use.app` and its nested apps and XPC services. If the managed copy is absent, decodex checks the desktop app’s bundled copy under `Contents/Resources/cua_node/lib/node_modules/@oai/sky/`.
+- **Skydive** — `${CODEX_HOME:-$HOME/.codex}/skydive/Skydive.app` and `Contents/Resources/Skydive.app` inside ChatGPT or Codex in `/Applications` or `~/Applications`. The script checks the Skydive app and its nested `Contents/SharedSupport/SkydiveHelper.app` against the IDs in OpenAI’s [macOS release feed](https://persistent.oaistatic.com/codex-app-prod/appcast.xml) build 26.1212.21740. It stops before confirmation if a discovered Skydive identity is unexpected.
+
+Finding a component inside ChatGPT does not include the parent app in the reset. If Skydive is missing, decodex says so and continues with any remaining targets. To specify a Skydive installation instead of the default locations, run `bash decodex.sh --skydive-app "/path/to/Skydive.app"`. This option leaves Computer Use discovery enabled.
 
 To also reset main apps named `ChatGPT.app` or `Codex.app` directly in `/Applications` and `~/Applications`, opt in with:
 
@@ -30,17 +35,19 @@ To also reset main apps named `ChatGPT.app` or `Codex.app` directly in `/Applica
 bash decodex.sh --include-main-apps
 ```
 
-It reads bundle IDs from metadata rather than guessing them from app names, combines and deduplicates all identities, and displays the target IDs and paths. No bundle selection is needed. Main apps contribute their own identity; only the Computer Use installation is searched for nested helpers.
+Decodex reads bundle IDs from app metadata, displays the first path found for each distinct ID, and asks once for the full list. No manual selection is required.
 
-With main apps enabled, the script works with either type of installation alone. A missing default Computer Use runtime is reported and skipped; the script never falls back to main apps without opt-in. If no valid identities are found, it exits without resetting anything. An invalid explicitly supplied path is an error, even if other apps were discovered.
+Either runtime can be used alone. If no valid identities are found or an explicit path is invalid, the script exits without resetting anything.
 
-If `--include-main-apps` finds neither a standard main app nor an explicitly supplied main-app path, it says that only Computer Use components will be targeted, if available. Required root applications must have readable, valid bundle IDs; otherwise discovery stops before confirmation and no permissions are reset. Nested helpers with missing, unreadable, or invalid IDs are listed as skipped, with a skipped-helper count.
+When requested main apps are absent, decodex reports this before confirmation. Missing or invalid metadata on a required app stops the run. Malformed nested Computer Use helpers are listed as skipped.
 
-It asks for one confirmation before resetting all three services for every listed identity:
+Every listed identity gets these resets.
 
 - Accessibility (`Accessibility`)
 - Screen Recording (`ScreenCapture`)
 - Automation (`AppleEvents`)
+
+For Skydive (`com.openai.sky.dive`) and its helper (`com.openai.sky.dive.agent`), decodex also runs `tccutil reset Microphone` with the corresponding ID. [OpenAI’s setup guide](https://help.openai.com/en/articles/20001745-using-skydive-on-your-mac) lists microphone access for voice, screen recording, and control through Accessibility or Device Control and Data Access. The helper receives the same scoped attempts as Skydive even if it has no separate grant. Decodex leaves the main ChatGPT/Codex microphone decisions unchanged even with `--include-main-apps`. Automation remains part of decodex’s existing policy.
 
 Enter `y` or `yes` to proceed, or press Enter to cancel. Automation is always included; the former `--automation` flag has been removed. Reset mode requires an interactive terminal.
 
@@ -80,7 +87,7 @@ Run `bash decodex.sh --help` for all options.
 
 The script uses macOS `tccutil reset` with a specific service and bundle ID. It forgets stored allow **and deny** decisions. It does not grant access, explicitly toggle System Settings switches, or prevent Codex from requesting permission again. macOS may prompt again the next time the component requests access.
 
-Quit Computer Use before resetting. If including main apps, quit ChatGPT/Codex too. Restart them afterward if necessary. The script reports failures by component and returns a nonzero exit status if any reset fails. Resetting the main app's permissions can also affect features outside Computer Use, such as screenshots and Work with Apps.
+End the session and quit Skydive and Computer Use before resetting. If including main apps, quit ChatGPT/Codex too. Restart them afterward if necessary. The script reports failures by component and returns a nonzero exit status if any reset fails. Resetting the main app's permissions can also affect features outside Computer Use, such as screenshots and Work with Apps.
 
 Every completed reset run ends with counts of successful, failed, and attempted resets, for example: `Reset summary: 3 succeeded, 9 failed (12 attempted).` Each count represents one service/bundle-ID pair, based on the reset command's exit status; a successful command does not prove a permission had previously been granted.
 
@@ -88,7 +95,7 @@ If `tccutil` reports “No such bundle identifier,” the summary explains how m
 
 ## Current limitations
 
-- Bundle discovery identifies installed components, not existing permission grants. The script attempts all three resets for every discovered identity, including helpers that may have no stored decisions.
+- Bundle discovery identifies installed components, not existing permission grants. The script attempts the listed resets for each discovered identity, including helpers that may have no stored decisions.
 - Automatic main-app discovery is limited to the exact names and directories above. Use `--main-app` for other locations or names. The script does not search the whole disk or discover permission entries for uninstalled apps.
 - The installation path limits discovery only. Resets target a service and bundle ID, so copies sharing a bundle ID cannot have their permissions reset independently by installation path.
 - The script does not inspect or directly edit the TCC database, disable macOS security protections, or uninstall Codex.
@@ -103,7 +110,7 @@ bash -n decodex.sh
 python3 -m unittest discover -s tests -v
 ```
 
-The tests create temporary application bundles and run a temporary copy of the script with `/usr/bin/tccutil` replaced by a mock. Automatic main-app discovery is redirected to fixture directories, so tests do not depend on apps installed on the test machine. They cover main apps being excluded by default, explicit opt-in, main apps and Computer Use together or separately, custom main-app paths, cross-installation duplicate IDs, equivalent application paths, symlink scope, traversal failures, missing option values, all three reset services, confirmation and cancellation, diagnostic mode, and reset failures. The production script has no command override for permission resets.
+The tests create temporary application bundles and run a temporary copy of the script with `/usr/bin/tccutil` replaced by a mock. Automatic main-app discovery is redirected to fixture directories, so tests do not depend on apps installed on the test machine. They cover main apps being excluded by default, explicit opt-in, main apps and Computer Use together or separately, custom main-app paths, cross-installation duplicate IDs, equivalent application paths, symlink scope, traversal failures, missing option values, Skydive discovery and microphone scope, confirmation and cancellation, diagnostic mode, and reset failures. The production script has no command override for permission resets.
 
 ## License
 

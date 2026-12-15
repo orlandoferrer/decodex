@@ -6,12 +6,13 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage: bash decodex.sh [--diagnose] [--verbose] [--app PATH] [--include-main-apps]
-                      [--main-app PATH ...]
+                      [--skydive-app PATH] [--main-app PATH ...]
 
-By default, target only Computer Use and its helpers. Ask once before
-resetting Accessibility, Screen Recording, and Automation decisions.
+Target Computer Use, Skydive and their helpers. Ask once before resetting
+Accessibility, Screen Recording and Automation, plus Microphone for Skydive.
 --diagnose     List bundle identities only; change nothing.
 --verbose      Show original reset command output for every service.
+--skydive-app PATH  Specify a Skydive.app instead of automatic discovery.
 --app PATH     Discover bundles inside a specific Computer Use .app.
 --include-main-apps  Also discover and target the main ChatGPT/Codex apps.
 --main-app PATH  Add a main app path; repeatable; implies --include-main-apps.
@@ -23,7 +24,7 @@ Computer Use runtime is skipped; no main apps are targeted without opt-in.
 
 Resetting forgets previous allow/deny decisions. It does not grant access or
 toggle switches. macOS may ask again when Computer Use next requests access.
-Quit ChatGPT/Codex and Computer Use before resetting; restart afterward.
+End Skydive and Computer Use sessions before resetting. Quit targeted apps.
 All discovered identities are targeted, even if they have no stored decision.
 Discovery does not establish which bundle owns a particular TCC permission.
 EOF
@@ -31,11 +32,12 @@ EOF
 
 if [ "$#" -eq 0 ]; then
   cat <<'EOF'
-Default run: reset permissions for Computer Use and its helpers only.
+Default run: reset permissions for Computer Use, Skydive and their helpers.
 Optional parameters for another run:
   --include-main-apps  Also reset permissions for ChatGPT/Codex.
   --diagnose           Preview targets without changing permissions.
   --verbose            Show original reset command output for every service.
+  --skydive-app PATH   Use a different Skydive installation.
   --app PATH           Use a different Computer Use installation.
   --main-app PATH      Add a main app path (implies --include-main-apps).
   --help               Show full usage.
@@ -47,15 +49,17 @@ fi
 diagnose=0
 verbose=0
 explicit_app=0
+skydive_path=
+codex_dir="${CODEX_HOME:-$HOME/.codex}"
 include_main_apps=0
 main_apps=()
-app_path="${CODEX_HOME:-$HOME/.codex}/computer-use/Codex Computer Use.app"
+app_path="$codex_dir/computer-use/Codex Computer Use.app"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --diagnose) diagnose=1 ;;
     --verbose) verbose=1 ;;
     --include-main-apps) include_main_apps=1 ;;
-    --app|--main-app)
+    --app|--main-app|--skydive-app)
       option=$1
       [ "$#" -ge 2 ] || { echo "$option requires a path." >&2; exit 2; }
       case "$2" in
@@ -64,6 +68,8 @@ while [ "$#" -gt 0 ]; do
       if [ "$option" = --app ]; then
         app_path=$2
         explicit_app=1
+      elif [ "$option" = --skydive-app ]; then
+        skydive_path=$2
       else
         main_apps+=("$2")
         include_main_apps=1
@@ -82,6 +88,7 @@ done
 discovery_file=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/decodex.XXXXXX")
 trap '/bin/rm -f "$discovery_file"' EXIT
 required_roots=()
+expected_ids=()
 
 add_root() {
   local root=$1
@@ -95,6 +102,7 @@ add_root() {
   }
   printf '%s\0' "$root" >> "$discovery_file"
   required_roots+=("$root")
+  expected_ids+=("${3:-}")
   if [ "$include_helpers" -eq 1 ]; then
     if ! /usr/bin/find "$root" -mindepth 1 -type d \( -name '*.app' -o -name '*.xpc' \) -print0 >> "$discovery_file"; then
       echo 'Could not completely discover Computer Use components. No permissions were reset.' >&2
@@ -103,29 +111,70 @@ add_root() {
   fi
 }
 
+application_dirs=("/Applications" "$HOME/Applications")
+desktop_apps=("${main_apps[@]+"${main_apps[@]}"}")
+for directory in "${application_dirs[@]}"; do
+  for name in ChatGPT.app Codex.app; do
+    candidate="$directory/$name"
+    if [ -e "$candidate" ] || [ -L "$candidate" ]; then
+      desktop_apps+=("$candidate")
+    fi
+  done
+done
+
 if [ "$explicit_app" -eq 1 ] || [ -e "$app_path" ] || [ -L "$app_path" ]; then
   add_root "$app_path" 1
 else
-  echo "Computer Use not found: $app_path (skipping). Use --app PATH for another location." >&2
+  echo "Computer Use not found: $app_path. Checking bundled copies." >&2
+  for desktop in "${desktop_apps[@]+"${desktop_apps[@]}"}"; do
+    bundled="$desktop/Contents/Resources/cua_node/lib/node_modules/@oai/sky/Codex Computer Use.app"
+    if [ -d "$bundled" ]; then
+      add_root "$bundled" 1
+    fi
+  done
+fi
+
+# The desktop app ships Skydive and can launch a managed copy in CODEX_HOME.
+# Check the two release identities before adding them to the reset list.
+add_skydive() {
+  local helper="$1/Contents/SharedSupport/SkydiveHelper.app"
+  add_root "$1" 0 com.openai.sky.dive
+  if [ -d "$helper" ] && [ ! -L "$helper" ]; then
+    add_root "$helper" 0 com.openai.sky.dive.agent
+  fi
+}
+
+if [ -n "$skydive_path" ]; then
+  add_skydive "$skydive_path"
+else
+  skydive_apps=("$codex_dir/skydive/Skydive.app")
+  for desktop in "${desktop_apps[@]+"${desktop_apps[@]}"}"; do
+    skydive_apps+=("$desktop/Contents/Resources/Skydive.app")
+  done
+  found_skydive=0
+  for app in "${skydive_apps[@]}"; do
+    if [ -d "$app" ]; then
+      add_skydive "$app"
+      found_skydive=1
+    fi
+  done
+  if [ "$found_skydive" -eq 0 ]; then
+    echo 'Skydive not found. No Skydive permissions targeted. Use --skydive-app PATH for a custom location.' >&2
+  fi
 fi
 
 if [ "$include_main_apps" -eq 1 ]; then
-  application_dirs=("/Applications" "$HOME/Applications")
-  for directory in "${application_dirs[@]}"; do
-    for name in ChatGPT.app Codex.app; do
-      candidate="$directory/$name"
-      if [ -e "$candidate" ] || [ -L "$candidate" ]; then
-        main_apps+=("$candidate")
-      fi
-    done
-  done
-  if [ "${#main_apps[@]}" -eq 0 ]; then
-    echo 'No main ChatGPT/Codex apps found in /Applications or ~/Applications. Only Computer Use components will be targeted, if available.' >&2
+  if [ "${#desktop_apps[@]}" -eq 0 ]; then
+    echo 'No main ChatGPT/Codex apps found. Only Computer Use and Skydive components will be targeted, if available.' >&2
   fi
+  for main_app in "${desktop_apps[@]+"${desktop_apps[@]}"}"; do
+    add_root "$main_app" 0
+  done
 fi
-for main_app in "${main_apps[@]+${main_apps[@]}}"; do
-  add_root "$main_app" 0
-done
+
+is_skydive() {
+  [[ "$1" = com.openai.sky.dive || "$1" = com.openai.sky.dive.agent ]]
+}
 
 ids=()
 paths=()
@@ -143,6 +192,12 @@ while IFS= read -r -d '' bundle; do
     skipped=$((skipped+1))
     continue
   fi
+  for ((r=0; r<${#required_roots[@]}; r++)); do
+    if [ "$bundle" = "${required_roots[$r]}" ] && [ -n "${expected_ids[$r]}" ] && [ "$id" != "${expected_ids[$r]}" ]; then
+      echo "Cannot verify Skydive bundle ID at $bundle. No permissions were reset." >&2
+      exit 1
+    fi
+  done
   duplicate=0
   for existing in "${ids[@]+${ids[@]}}"; do
     [ "$existing" != "$id" ] || duplicate=1
@@ -152,23 +207,25 @@ while IFS= read -r -d '' bundle; do
   paths+=("$bundle")
 done < "$discovery_file"
 
-[ "${#ids[@]}" -gt 0 ] || { echo 'No bundle identifiers found. Use --app PATH or --main-app PATH for another location.' >&2; exit 1; }
+[ "${#ids[@]}" -gt 0 ] || { echo 'No bundle identifiers found. Use --app PATH, --skydive-app PATH or --main-app PATH for another location.' >&2; exit 1; }
 printf '\nDiscovered identities (including helpers, which may not own permissions):\n'
 for ((i=0; i<${#ids[@]}; i++)); do
   printf '\n  %d) %s\n     %s\n' "$((i+1))" "${ids[$i]}" "${paths[$i]}"
+  if is_skydive "${ids[$i]}"; then
+    printf '     Also reset Microphone (Skydive voice)\n'
+  fi
 done
 printf '\nServices: Accessibility, ScreenCapture (Screen Recording), AppleEvents (Automation)\n'
 [ "$skipped" -eq 0 ] || printf 'Skipped %d helper(s) with unusable bundle metadata; see the paths above.\n' "$skipped"
 [ "$diagnose" -eq 0 ] || exit 0
 [ -t 0 ] || { echo 'Interactive terminal required. Use --diagnose for discovery.' >&2; exit 1; }
 
-if ! read -r -p 'Reset all three services for every identity listed above? [y/N] ' answer; then
+if ! read -r -p 'Reset the permissions listed above? [y/N] ' answer; then
   echo 'Cancelled.'
   exit 0
 fi
 case "$answer" in y|Y|yes|YES) ;; *) echo 'Cancelled.'; exit 0 ;; esac
 
-services=(Accessibility ScreenCapture AppleEvents)
 successes=0
 failures=0
 not_found=0
@@ -181,6 +238,10 @@ for ((i=0; i<${#ids[@]}; i++)); do
   component_successes=0
   component_not_found=0
   component_other_failures=0
+  services=(Accessibility ScreenCapture AppleEvents)
+  if is_skydive "$id"; then
+    services+=(Microphone)
+  fi
   details=()
   for service in "${services[@]}"; do
     if reset_output=$(LC_ALL=C /usr/bin/tccutil reset "$service" "$id" 2>&1); then

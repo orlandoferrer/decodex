@@ -281,7 +281,7 @@ class DecodexTests(unittest.TestCase):
         self.assertEqual(self.resets(), [])
 
     def test_missing_app_value_is_rejected_before_any_prompt(self):
-        for option in ("--app", "--main-app"):
+        for option in ("--app", "--main-app", "--skydive-app"):
             for suffix in ((), ("",), ("--diagnose",), ("--help",), ("-h",), ("--app",), ("--main-app",), ("--include-main-apps",)):
                 with self.subTest(option=option, suffix=suffix):
                     result = self.run_script(option, *suffix, reply=f"{self.app}\ny\n")
@@ -319,7 +319,7 @@ class DecodexTests(unittest.TestCase):
         result = self.run_script("--include-main-apps", reply="y\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("No main ChatGPT/Codex apps found", result.stderr)
-        self.assertIn("Only Computer Use components will be targeted", result.stderr)
+        self.assertIn("Only Computer Use and Skydive components will be targeted", result.stderr)
         self.assertLess(result.stderr.index("No main ChatGPT/Codex apps found"),
                         result.stderr.index("[y/N]"))
         self.assertEqual(len(self.resets()), 9)
@@ -381,13 +381,78 @@ class DecodexTests(unittest.TestCase):
 
     def test_explicit_missing_paths_fail_even_when_other_apps_exist(self):
         self.install_main_apps()
-        for option in ("--app", "--main-app"):
+        for option in ("--app", "--main-app", "--skydive-app"):
             with self.subTest(option=option):
                 result = self.run_script(option, str(self.root / "Missing.app"), reply="y\n")
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("Not an application bundle", result.stderr)
                 self.assertNotIn("[y/N]", result.stderr)
                 self.assertEqual(self.resets(), [])
+
+    def install_skydive(self, path):
+        self.bundle(path, "com.openai.sky.dive")
+        self.bundle(path / "Contents/SharedSupport/SkydiveHelper.app", "com.openai.sky.dive.agent")
+
+    def test_bundled_skydive_is_default_and_mic_is_scoped(self):
+        chat, _ = self.install_main_apps()
+        self.install_skydive(chat / "Contents/Resources/Skydive.app")
+        self.install_skydive(self.root / "codex home/skydive/Skydive.app")
+        result = self.run_script(reply="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("[y/N]"), 1)
+        self.assertEqual(len(self.resets()), 17)
+        self.assertCountEqual([r for r in self.resets() if "com.openai.sky.dive" in r],
+                              [f"reset {service} {identifier}"
+                               for service in ("Accessibility", "ScreenCapture", "AppleEvents", "Microphone")
+                               for identifier in ("com.openai.sky.dive", "com.openai.sky.dive.agent")])
+        self.assertNotIn("com.example.mainchat", result.stdout)
+        self.assertIn("17 succeeded, 0 failed", result.stdout)
+
+    def test_bundled_skydive_preview_without_managed_copy(self):
+        chat, _ = self.install_main_apps()
+        self.install_skydive(chat / "Contents/Resources/Skydive.app")
+        result = self.run_script("--diagnose")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("com.openai.sky.dive.agent", result.stdout)
+        self.assertIn("Microphone", result.stdout)
+        self.assertNotIn("com.example.mainchat", result.stdout)
+        self.assertEqual(self.resets(), [])
+
+    def test_managed_skydive_alone_and_mic_failure(self):
+        shutil.rmtree(self.app)
+        self.install_skydive(self.root / "codex home/skydive/Skydive.app")
+        result = self.run_script("--verbose", reply="y\n", fail_service="Microphone")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Microphone: failed", result.stdout)
+        self.assertIn("6 succeeded, 2 failed (8 attempted)", result.stdout)
+
+    def test_custom_skydive_does_not_reset_main_app_microphone(self):
+        self.install_main_apps()
+        custom = self.root / "Custom Skydive.app"
+        self.bundle(custom, "com.openai.sky.dive")
+        result = self.run_script("--skydive-app", str(custom), "--include-main-apps", reply="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reset Accessibility com.example.mainchat", self.resets())
+        self.assertEqual([r for r in self.resets() if "Microphone" in r],
+                         ["reset Microphone com.openai.sky.dive"])
+
+    def test_unexpected_skydive_id_stops_before_confirmation(self):
+        result = self.run_script("--skydive-app", str(self.app), reply="y\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Cannot verify Skydive", result.stderr)
+        self.assertNotIn("[y/N]", result.stderr)
+        self.assertEqual(self.resets(), [])
+
+    def test_bundled_computer_use_fallback(self):
+        chat, _ = self.install_main_apps()
+        shutil.rmtree(self.app)
+        bundled = chat / "Contents/Resources/cua_node/lib/node_modules/@oai/sky/Codex Computer Use.app"
+        self.bundle(bundled, "com.openai.sky.CUAService")
+        result = self.run_script(reply="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Skydive not found", result.stderr)
+        self.assertCountEqual(self.resets(), [f"reset {s} com.openai.sky.CUAService"
+                                              for s in ("Accessibility", "ScreenCapture", "AppleEvents")])
 
     def test_default_reset_excludes_installed_main_apps(self):
         self.install_main_apps()
