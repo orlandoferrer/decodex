@@ -24,7 +24,7 @@ Computer Use runtime is skipped; no main apps are targeted without opt-in.
 
 Resetting forgets previous allow/deny decisions. It does not grant access or
 toggle switches. macOS may ask again when Computer Use next requests access.
-End Skydive and Computer Use sessions before resetting. Quit targeted apps.
+Finish any active Computer Use or Skydive sessions before resetting.
 All discovered identities are targeted, even if they have no stored decision.
 Discovery does not establish which bundle owns a particular TCC permission.
 EOF
@@ -46,6 +46,7 @@ Example: bash decodex.sh --include-main-apps
 EOF
 fi
 
+gui=0
 diagnose=0
 verbose=0
 explicit_app=0
@@ -56,6 +57,7 @@ main_apps=()
 app_path="$codex_dir/computer-use/Codex Computer Use.app"
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --gui) gui=1 ;;
     --diagnose) diagnose=1 ;;
     --verbose) verbose=1 ;;
     --include-main-apps) include_main_apps=1 ;;
@@ -163,12 +165,14 @@ else
   fi
 fi
 
+main_roots=()
 if [ "$include_main_apps" -eq 1 ]; then
   if [ "${#desktop_apps[@]}" -eq 0 ]; then
     echo 'No main ChatGPT/Codex apps found. Only Computer Use and Skydive components will be targeted, if available.' >&2
   fi
   for main_app in "${desktop_apps[@]+"${desktop_apps[@]}"}"; do
     add_root "$main_app" 0
+    main_roots+=("${required_roots[${#required_roots[@]}-1]}")
   done
 fi
 
@@ -208,23 +212,53 @@ while IFS= read -r -d '' bundle; do
 done < "$discovery_file"
 
 [ "${#ids[@]}" -gt 0 ] || { echo 'No bundle identifiers found. Use --app PATH, --skydive-app PATH or --main-app PATH for another location.' >&2; exit 1; }
-printf '\nDiscovered identities (including helpers, which may not own permissions):\n'
-for ((i=0; i<${#ids[@]}; i++)); do
-  printf '\n  %d) %s\n     %s\n' "$((i+1))" "${ids[$i]}" "${paths[$i]}"
-  if is_skydive "${ids[$i]}"; then
-    printf '     Also reset Microphone (Skydive voice)\n'
-  fi
-done
-printf '\nServices: Accessibility, ScreenCapture (Screen Recording), AppleEvents (Automation)\n'
-[ "$skipped" -eq 0 ] || printf 'Skipped %d helper(s) with unusable bundle metadata; see the paths above.\n' "$skipped"
-[ "$diagnose" -eq 0 ] || exit 0
-[ -t 0 ] || { echo 'Interactive terminal required. Use --diagnose for discovery.' >&2; exit 1; }
+# Private app protocol. NUL fields preserve paths containing tabs or newlines.
+# The GUI returns the exact preview after confirmation. Recheck every target
+# before running even the first reset, including newly installed helpers.
+gui_plan() {
+  local i group main
+  for ((i=0; i<${#ids[@]}; i++)); do
+    group=computer
+    for main in "${main_roots[@]+"${main_roots[@]}"}"; do
+      if [ "${paths[$i]}" = "$main" ]; then group=main; fi
+    done
+    if is_skydive "${ids[$i]}"; then group=skydive; fi
+    printf '%s\0%s\0%s\0' "$group" "${ids[$i]}" "${paths[$i]}"
+  done
+}
 
-if ! read -r -p 'Reset the permissions listed above? [y/N] ' answer; then
-  echo 'Cancelled.'
-  exit 0
+if [ "$gui" -eq 1 ]; then
+  if [ "$diagnose" -eq 1 ]; then
+    gui_plan
+    exit 0
+  fi
+  gui_plan > "$discovery_file"
+  if ! /usr/bin/cmp -s "$discovery_file" -; then
+    echo 'The components changed. Scan again before resetting. No permissions were reset.' >&2
+    exit 1
+  fi
+  # Keep human-readable output separate from the result records.
+  exec 3>&1 > /dev/null
+else
+  printf '\nDiscovered identities (including helpers, which may not own permissions):\n'
+  for ((i=0; i<${#ids[@]}; i++)); do
+    printf '\n  %d) %s\n     %s\n' "$((i+1))" "${ids[$i]}" "${paths[$i]}"
+    if is_skydive "${ids[$i]}"; then
+      printf '     Also reset Microphone (Skydive voice)\n'
+    fi
+  done
+  printf '\nServices: Accessibility, ScreenCapture (Screen Recording), AppleEvents (Automation)\n'
+  [ "$skipped" -eq 0 ] || printf 'Skipped %d helper(s) with unusable bundle metadata; see the paths above.\n' "$skipped"
+  [ "$diagnose" -eq 0 ] || exit 0
+  [ -t 0 ] || { echo 'Interactive terminal required. Use --diagnose for discovery.' >&2; exit 1; }
+
+  if ! read -r -p 'Reset the permissions listed above? [y/N] ' answer; then
+    echo 'Cancelled.'
+    exit 0
+  fi
+  case "$answer" in y|Y|yes|YES) ;; *) echo 'Cancelled.'; exit 0 ;; esac
+
 fi
-case "$answer" in y|Y|yes|YES) ;; *) echo 'Cancelled.'; exit 0 ;; esac
 
 successes=0
 failures=0
@@ -245,18 +279,24 @@ for ((i=0; i<${#ids[@]}; i++)); do
   details=()
   for service in "${services[@]}"; do
     if reset_output=$(LC_ALL=C /usr/bin/tccutil reset "$service" "$id" 2>&1); then
+      outcome=success
       details+=("$service: succeeded" "$reset_output")
       successes=$((successes+1))
       component_successes=$((component_successes+1))
     else
+      outcome=error
       details+=("$service: failed" "$reset_output")
       failures=$((failures+1))
       case "$reset_output" in
         *'No such bundle identifier'*)
+          outcome=unknown
           not_found=$((not_found+1))
           component_not_found=$((component_not_found+1)) ;;
         *) component_other_failures=$((component_other_failures+1)) ;;
       esac
+    fi
+    if [ "$gui" -eq 1 ]; then
+      printf '%s\0%s\0%s\0%s\0' "$id" "$service" "$outcome" "$reset_output" >&3
     fi
   done
   printf '  %s [%s]: %d succeeded, %d failed' "$component" "$id" "$component_successes" "$((component_not_found+component_other_failures))"

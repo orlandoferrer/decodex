@@ -91,6 +91,45 @@ class DecodexTests(unittest.TestCase):
     def resets(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
 
+    def test_gui_requires_exact_preview_before_reset(self):
+        command = ["/bin/bash", str(self.script), "--gui"]
+        env = dict(os.environ, RESET_LOG=str(self.log), HOME=str(self.user_home),
+                   CODEX_HOME=str(self.root / "codex home"))
+
+        def invoke(*args, data=b""):
+            return subprocess.run(command + list(args), input=data, capture_output=True,
+                                  env=env, timeout=10)
+
+        self.bundle(self.app / "Contents" / "A\nHelper.app", "com.example.newline")
+        preview = invoke("--diagnose")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn(b"A\nHelper.app\0", preview.stdout)
+        for data in (b"", b"y\n", preview.stdout[:-1], preview.stdout + b"extra"):
+            self.assertNotEqual(invoke(data=data).returncode, 0)
+        self.bundle(self.app / "Contents" / "New.app", "com.example.new")
+        self.assertNotEqual(invoke(data=preview.stdout).returncode, 0)
+        self.assertEqual(self.resets(), [])
+        result = invoke(data=invoke("--diagnose").stdout)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count(b"\0success\0"), 15)
+        self.assertEqual(len(self.resets()), 15)
+
+    @unittest.skipUnless(shutil.which("swiftc"), "requires Swift compiler")
+    def test_swift_engine_with_mocked_resets(self):
+        sky = self.root / "codex home" / "skydive" / "Skydive.app"
+        self.bundle(sky, "com.openai.sky.dive")
+        self.bundle(sky / "Contents/SharedSupport/SkydiveHelper.app", "com.openai.sky.dive.agent")
+        self.bundle(self.applications / "ChatGPT.app", "com.example.main")
+        repo = Path(__file__).resolve().parents[1]
+        check = self.root / "check"
+        subprocess.run(["swiftc", repo / "macos/Engine.swift", repo / "tests/EngineCheck.swift",
+                        "-o", check], check=True, timeout=120)
+        env = dict(os.environ, RESET_LOG=str(self.log), HOME=str(self.user_home),
+                   CODEX_HOME=str(self.root / "codex home"), MISSING_ID="com.example.client",
+                   FAIL_SERVICE="AppleEvents")
+        subprocess.run([check, self.script], env=env, check=True, timeout=15)
+        self.assertEqual(len(self.resets()), 20)
+
     def test_diagnose_lists_unique_valid_components_without_resets(self):
         result = self.run_script("--diagnose", "--app", str(self.app))
         self.assertEqual(result.returncode, 0, result.stderr)
