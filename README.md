@@ -1,5 +1,8 @@
 # Decodex
 
+> [!WARNING]
+> **macOS 27.3** — Decodex hasn’t been tested with the [new permission settings introduced in macOS 27.3](https://developer.apple.com/news/?id=oqng0zjk). We haven’t verified whether resetting Accessibility also clears per-app approvals under System & App Protection Override.
+
 Decodex clears saved macOS permission decisions for Computer Use, Skydive, and their helpers after a session. Use the [Mac app](#mac-app) for a guided reset or the [command line](#command-line) to specify custom installation paths. Both use the same Bash script and ask once before resetting.
 
 <img src="docs/decodex.png" width="590" alt="Decodex showing six components found, Computer Use and Skydive permissions, and the main apps switch turned off">
@@ -117,6 +120,7 @@ These ideas are open for consideration. None are scheduled.
 - [ ] **Session reminders** — Investigate whether session endings can be detected reliably before offering an optional reminder to reset permissions.
 - [ ] **Local reset history** — Keep an optional record of past attempts and results on the Mac.
 - [ ] **Claude Code** — Investigate resetting [Computer Use permissions](https://code.claude.com/docs/en/computer-use) for Claude Desktop and the CLI. Check how resetting Accessibility and Screen Recording would affect other tools that share the same terminal.
+- [ ] **Gemini** — Investigate which macOS permissions Gemini Computer Use requires, which apps hold them, and how Decodex could reset them without affecting other tools.
 - [ ] **Other AI assistants** — Explore opt-in permission resets for additional AI assistants.
 
 ## Development
