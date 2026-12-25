@@ -11,151 +11,222 @@ struct Decodex: App {
     }
 }
 
+private let titles = ["computer-use": "Computer Use", "skydive": "Skydive", "chatgpt": "ChatGPT",
+                      "codex": "Codex", "claude-desktop": "Claude Desktop", "host": "Claude Code CLI"]
+
 struct ResetView: View {
-    @State private var includeMain = false
-    @State private var plan: Plan?
+    @State private var catalog = Catalog()
+    @State private var choices = [String: Set<Permission>]()
+    @State private var expanded: Set<String> = ["skydive"]
+    @State private var host: String?
+    @State private var busy = false
+    @State private var review = false
+    @State private var details = false
     @State private var report: Report?
     @State private var failure: String?
-    @State private var busy = false
-    @State private var details = false
-    @State private var confirming = false
+    private var plan: Plan { catalog.plan.selecting(choices) }
+    private var needsReview: Bool {
+        ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 27, minorVersion: 3, patchVersion: 0))
+            && plan.components.contains { $0.services.contains(.accessibility) }
+    }
+    private var engine: Engine? {
+        Bundle.main.url(forResource: "decodex", withExtension: "sh").map { Engine(script: $0) }
+    }
 
-    private func run(_ confirmed: Plan? = nil) {
+    private func scan(keepingChoices: Bool = false) {
         guard !busy else { return }
+        guard let engine else { failure = "Missing reset script. Rebuild Decodex."; return }
         busy = true
         failure = nil
         report = nil
-        if confirmed == nil { plan = nil }
-        let main = includeMain
+        let path = host
+        if !keepingChoices { choices = [:] }
         Task {
-            defer { busy = false }
+            let result = await Task.detached { engine.scan(host: path) }.value
+            for group in Array(choices.keys) {
+                if catalog.plan.components.filter({ $0.group == group }).map(\.path) !=
+                    result.plan.components.filter({ $0.group == group }).map(\.path) {
+                    choices[group] = nil
+                }
+            }
+            catalog = result
+            busy = false
+        }
+    }
+
+    private func reset() {
+        let confirmed = plan
+        guard let engine, !busy, confirmed.attempts > 0 else { return }
+        busy = true
+        Task {
             do {
-                guard let script = Bundle.main.url(forResource: "decodex", withExtension: "sh") else {
-                    throw EngineError(message: "The bundled script is missing. Rebuild Decodex.")
-                }
-                let engine = Engine(script: script)
-                if let confirmed {
-                    report = try await Task.detached { try engine.reset(confirmed) }.value
-                } else {
-                    plan = try await Task.detached { try engine.scan(includeMain: main) }.value
-                }
+                report = try await Task.detached { try engine.reset(confirmed) }.value
             } catch {
-                plan = nil
-                failure = error.localizedDescription
+                report = Report(attempts: [], issue: error.localizedDescription)
+            }
+            busy = false
+        }
+    }
+
+    private func chooseHost() {
+        let picker = NSOpenPanel()
+        picker.allowedContentTypes = [.applicationBundle]
+        picker.prompt = "Choose terminal or IDE"
+        picker.message = "Choose the app you granted access to for Claude Code. This affects every tool using it."
+        guard picker.runModal() == .OK, let url = picker.url else { return }
+        choices["host"] = nil
+        host = url.path
+        expanded.insert("host")
+        scan(keepingChoices: true)
+    }
+
+    private func binding(_ group: String, _ permission: Permission) -> Binding<Bool> {
+        Binding(get: { choices[group]?.contains(permission) == true }, set: { selected in
+            if selected { choices[group, default: []].insert(permission) }
+            else { choices[group]?.remove(permission) }
+        })
+    }
+
+    private func agent(_ group: String) -> some View {
+        let items = catalog.plan.components.filter { $0.group == group }
+        let permissions = items.first?.services ?? []
+        let count = choices[group]?.count ?? 0
+        let name = group == "host" ? (items.first?.name ?? "Claude Code CLI") : titles[group]!
+        let problem = catalog.unavailable[group]
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 9) {
+                if permissions.isEmpty {
+                    Toggle(name, isOn: .constant(false)).disabled(true)
+                    Spacer()
+                    Text(problem != nil ? "Unavailable" : group == "host" ? "Shared host" : "Not found")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Toggle(name, sources: permissions.map { binding(group, $0) }, isOn: \.self)
+                        .fontWeight(.medium)
+                    Button {
+                        if expanded.contains(group) { expanded.remove(group) } else { expanded.insert(group) }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if items.count > 1 { Text("\(items.count) components ·") }
+                            Text("\(count) of \(permissions.count) selected")
+                            Image(systemName: expanded.contains(group) ? "chevron.down" : "chevron.right").frame(width: 12)
+                        }.contentShape(Rectangle()).foregroundStyle(.secondary)
+                    }.buttonStyle(.plain).accessibilityLabel("Permissions for \(name)")
+                }
+                if group == "host" {
+                    Button(host == nil ? "Choose App…" : "Change…") { chooseHost() }
+                    if host != nil {
+                        Button("Remove") { host = nil; choices["host"] = nil; scan(keepingChoices: true) }
+                    }
+                }
+            }
+            if let problem { Text(problem).foregroundStyle(.red).textSelection(.enabled) }
+            if expanded.contains(group) && !permissions.isEmpty {
+                LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 9) {
+                    ForEach(permissions, id: \.self) { permission in
+                        Toggle(permission.title, isOn: binding(group, permission))
+                    }
+                }.padding(.leading, 24)
+            }
+            if count > 0 || (group == "host" && host != nil) {
+                if group == "host" {
+                    Text("Shared app. This affects every tool using \(name), including tools unrelated to Claude Code.").foregroundStyle(.orange)
+                } else if group == "claude-desktop" {
+                    Text("May affect Quick Entry and Quick Write.").foregroundStyle(.secondary)
+                } else if group == "chatgpt" || group == "codex" {
+                    Text("May affect screenshots and Work with Apps.").foregroundStyle(.secondary)
+                }
+            }
+        }.toggleStyle(.checkbox).padding(.vertical, 12)
+    }
+
+    private var selection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Agents").bold()
+                Spacer()
+                Button("Select usual resets") {
+                    choices = [:]
+                    for item in catalog.plan.components where ["computer-use", "skydive"].contains(item.group) {
+                        choices[item.group] = Set(item.services)
+                    }
+                }
+                Button("Clear All") { choices = [:] }
+            }.buttonStyle(.link)
+            VStack(spacing: 0) {
+                agent("computer-use")
+                Divider()
+                agent("skydive")
+            }.panel()
+            Text("Main apps and shared hosts").bold().padding(.top, 5)
+            VStack(spacing: 0) {
+                agent("chatgpt")
+                Divider()
+                agent("codex")
+                Divider()
+                agent("claude-desktop")
+                Divider()
+                agent("host")
+            }.panel()
+            if !catalog.warnings.isEmpty {
+                DisclosureGroup("Scan notes") {
+                    Text(catalog.warnings.joined(separator: "\n")).textSelection(.enabled)
+                }
             }
         }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 12) {
-                    Image(nsImage: NSApplication.shared.applicationIconImage)
-                        .resizable().frame(width: 76, height: 76)
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(report == nil ? "Reset permissions" : "Reset results").font(.system(size: 24, weight: .bold))
-                        Text(report == nil ? "Clear saved macOS permission decisions after your session."
-                             : "Each attempt covers one permission for one component.")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                if failure == nil {
-                    HStack {
-                        if let plan {
-                            Text(plan.components.count == 1 ? "1 component found" : "\(plan.components.count) components found").bold()
-                        } else {
-                            Text("Finding components…").bold()
-                        }
-                        Spacer()
-                        Button("Show Details") { details = true }.buttonStyle(.link).disabled(busy)
-                    }
-                }
-                if let report {
-                    results(report)
-                } else {
-                    VStack(spacing: 0) {
-                        row("computer", "Computer Use", "desktopcomputer", .blue)
-                        Divider()
-                        row("skydive", "Skydive", "paperplane.fill", .purple)
-                        Divider()
-                        Toggle(isOn: $includeMain) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Include main ChatGPT and Codex apps").bold()
-                                Text("Accessibility, Screen Recording, Automation").foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .toggleStyle(.switch).disabled(busy).padding(.vertical, 14)
-                        .onChange(of: includeMain) { run() }
-                    }.panel()
-                    if let failure {
-                        ScrollView {
-                            Text(failure).foregroundStyle(.red).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                        }.frame(height: 82)
-                    } else if busy {
-                        HStack {
-                            ProgressView().controlSize(.small)
-                            Text(plan == nil ? "Checking installed apps…" : "Resetting permissions…")
-                        }
-                    } else if let plan {
-                        if includeMain && !plan.components.contains(where: { $0.group == "main" }) {
-                            Label("No main apps found.", systemImage: "info.circle")
-                        }
-                        if plan.warnings.contains("Skipped helper") {
-                            Label("Some helpers were skipped. See details.", systemImage: "exclamationmark.triangle")
-                        }
-                        Text("Includes helpers. Some components may have no saved permissions. macOS may ask for access again the next time you use these apps.")
-                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }.padding(.horizontal, 28).padding(.top, 8).padding(.bottom, 22)
-            Divider()
-            HStack(spacing: 10) {
-                if plan != nil {
-                    Button("Scan Again", systemImage: "arrow.clockwise") { run() }.labelStyle(.iconOnly).help("Scan Again")
+            HStack(spacing: 12) {
+                Image(nsImage: NSApplication.shared.applicationIconImage).resizable().frame(width: 62, height: 62)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(report == nil ? "Choose permissions to reset" : "Reset results").font(.title2.bold())
+                    Text(report == nil ? "Checkmarks select resets. Current access is unknown. Resetting clears saved approvals and denials." : "Each attempt covers one permission for one component.")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
-                Button(report == nil ? "Cancel" : "Done") { NSApp.terminate(nil) }
-                    .keyboardShortcut(report == nil ? .cancelAction : .defaultAction)
-                if report == nil {
-                    if failure != nil {
-                        Button("Scan Again") { run() }.keyboardShortcut(.defaultAction)
+            }.padding(.horizontal, 24).padding(.vertical, 12)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let failure { Text(failure).foregroundStyle(.red) }
+                    if let report {
+                        if let issue = report.issue { Text(issue).foregroundStyle(.red).textSelection(.enabled) }
+                        results(report)
+                        Button("Show Details") { details = true }
                     } else {
-                        Button("Reset Permissions…") { confirming = true }
-                            .buttonStyle(.borderedProminent).tint(.blue)
-                            .keyboardShortcut(.defaultAction).disabled(plan == nil)
+                        selection
                     }
-                }
-            }.controlSize(.large).padding(.horizontal, 28).padding(.vertical, 15).disabled(busy)
-        }
-        .frame(width: 590)
-        .onAppear { if plan == nil && !busy { run() } }
-        .sheet(isPresented: $details) {
-            if let plan { Details(plan: plan, report: report) }
-        }
-        .alert("Reset the listed permissions?", isPresented: $confirming) {
-            Button("Cancel", role: .cancel) {}
-            Button("Reset Permissions", role: .destructive) { if let plan { run(plan) } }
-        } message: {
-            Text("Make sure any active Computer Use or Skydive sessions have finished. macOS may ask for permission again the next time you use them."
-                + (plan?.components.contains(where: { $0.group == "main" }) == true ? " Main app resets may also affect screenshots and Work with Apps." : ""))
-        }
-    }
-
-    private func row(_ group: String, _ title: String, _ symbol: String, _ tint: Color) -> some View {
-        let found = plan?.components.contains { $0.group == group } ?? false
-        return HStack(spacing: 13) {
-            Image(systemName: symbol).font(.system(size: 20)).foregroundStyle(tint)
-                .frame(width: 38, height: 38).background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).bold()
-                Text(found ? "Accessibility, Screen Recording, Automation" + (group == "skydive" ? ", Microphone" : "") : (plan == nil ? "—" : "Not found · skipped"))
-                    .foregroundStyle(.secondary)
+                    if needsReview {
+                        Label(report == nil ? "Decodex can’t verify all System & App Protection Override approvals on macOS 27.3 or later." :
+                              "Check System Settings → Privacy & Security → System & App Protection Override for remaining approvals.",
+                              systemImage: "exclamationmark.triangle")
+                    }
+                }.padding(.horizontal, 26).padding(.bottom, 12).disabled(busy)
             }
-            Spacer()
-        }.padding(.vertical, 14).opacity(found ? 1 : 0.65)
+            Divider()
+            HStack {
+                Button("Scan Again", systemImage: "arrow.clockwise") { scan() }.labelStyle(.iconOnly).help("Scan again and clear selections")
+                if busy { ProgressView().controlSize(.small) }
+                else { Text("\(plan.attempts) reset attempt\(plan.attempts == 1 ? "" : "s") · \(plan.components.count) component\(plan.components.count == 1 ? "" : "s")").foregroundStyle(.secondary) }
+                Spacer()
+                Button(report == nil ? "Cancel" : "Done") { NSApp.terminate(nil) }.keyboardShortcut(.cancelAction)
+                if report == nil {
+                    Button("Review Reset…") { review = true }.buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction).disabled(plan.attempts == 0)
+                }
+            }.padding(.horizontal, 22).padding(.vertical, 14).disabled(busy)
+        }
+        .frame(width: 590, height: 558)
+        .task { scan() }
+        .sheet(isPresented: $review) {
+            Details(plan: plan, report: nil, needsReview: needsReview, confirm: reset)
+        }
+        .sheet(isPresented: $details) {
+            Details(plan: plan, report: report, needsReview: needsReview, confirm: nil)
+        }
     }
-
     private func results(_ report: Report) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             Label("\(report.count("success")) succeeded", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
@@ -163,7 +234,7 @@ struct ResetView: View {
             Label("\(report.count("unknown")) failed because macOS didn’t recognize the bundle ID", systemImage: "questionmark.circle")
             Divider()
             Label("\(report.count("error")) failed for other reasons", systemImage: "exclamationmark.triangle")
-            Text("Show Details lists the result for each permission. A successful reset can also mean there was no saved decision.").foregroundStyle(.secondary)
+            Text("Show Details lists reported results. A successful command can also mean there was no saved decision.").foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }.padding(.vertical, 16).panel()
     }
@@ -180,18 +251,27 @@ extension View {
 struct Details: View {
     let plan: Plan
     let report: Report?
+    let needsReview: Bool
+    let confirm: (() -> Void)?
     @Environment(\.dismiss) var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Component details").font(.title2.bold())
+            Text(confirm == nil ? "Component details" : "Review \(plan.attempts) reset attempt\(plan.attempts == 1 ? "" : "s")").font(.title2.bold())
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(plan.components) { item in
                         Text(item.name).bold()
+                        Text(item.services.map(\.title).joined(separator: ", ")).foregroundStyle(.blue)
                         Text(item.id).font(.system(.body, design: .monospaced))
                         Text(item.path).foregroundStyle(.secondary)
                         if let report {
+                            let missing = item.services.filter { permission in
+                                !report.attempts.contains { $0.id == item.id && $0.service == permission.rawValue }
+                            }
+                            if !missing.isEmpty {
+                                Text("No result for " + missing.map(\.title).joined(separator: ", ")).foregroundStyle(.secondary)
+                            }
                             ForEach(report.attempts.filter { $0.id == item.id }, id: \.service) { attempt in
                                 Text("\(attempt.service) — \(attempt.outcome == "unknown" ? "unrecognized bundle ID" : attempt.outcome)").bold()
                                 if !attempt.message.isEmpty { Text(attempt.message).font(.callout) }
@@ -199,10 +279,29 @@ struct Details: View {
                         }
                         Divider()
                     }
-                    if !plan.warnings.isEmpty { Text(plan.warnings).foregroundStyle(.secondary) }
+
                 }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }
-            HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
+            if let confirm {
+                Text("Finish active sessions first. This clears allow and deny decisions for all copies sharing each bundle ID. macOS may ask again.")
+                if plan.components.contains(where: { ["chatgpt", "codex"].contains($0.group) }) {
+                    Text("Main app resets may affect screenshots and Work with Apps.")
+                }
+                if let host = plan.components.first(where: { $0.group == "host" }) {
+                    Text("Resetting \(host.name) affects every tool using that app.").bold()
+                }
+                if plan.components.contains(where: { $0.group == "claude-desktop" }) {
+                    Text("Claude Desktop resets may affect Quick Entry and Quick Write.")
+                }
+                if needsReview { Text("Verify System & App Protection Override in System Settings afterward.") }
+                HStack {
+                    Spacer()
+                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button("Reset Permissions", role: .destructive) { dismiss(); confirm() }
+                }
+            } else {
+                HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
+            }
         }.padding(22).frame(width: 550, height: 460)
     }
 }

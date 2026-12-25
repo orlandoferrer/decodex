@@ -4,15 +4,61 @@ struct Component: Identifiable {
     let group: String
     let id: String
     let path: String
+    let services: [Permission]
     var name: String { URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent }
 }
 
+enum Permission: String, CaseIterable {
+    case accessibility = "Accessibility", screen = "ScreenCapture", automation = "AppleEvents", microphone = "Microphone"
+    var title: String {
+        switch self {
+        case .screen: return "Screen Recording"
+        case .automation: return "Automation"
+        default: return rawValue
+        }
+    }
+    var option: String { title.lowercased().replacingOccurrences(of: " ", with: "-") }
+}
+
 struct Plan {
-    let data: Data
     let components: [Component]
-    let warnings: String
-    let includeMain: Bool
-    var attempts: Int { components.reduce(0) { $0 + ($1.group == "skydive" ? 4 : 3) } }
+    var attempts: Int { components.reduce(0) { $0 + $1.services.count } }
+    var data: Data {
+        var result = Data()
+        for item in components {
+            for field in [item.group, item.id, item.path, item.services.map(\.rawValue).joined(separator: " ")] {
+                result.append(contentsOf: field.utf8)
+                result.append(0)
+            }
+        }
+        return result
+    }
+
+    var arguments: [String] {
+        var args = [String]()
+        var seen = Set<String>()
+        for item in components where seen.insert(item.group).inserted {
+            if item.group == "host" { args += ["--host-app", item.path] }
+            for permission in item.services {
+                args += ["--select", item.group + ":" + permission.option]
+            }
+        }
+        return args
+    }
+
+    func selecting(_ choices: [String: Set<Permission>]) -> Plan {
+        Plan(components: components.compactMap { item in
+            let services = item.services.filter { choices[item.group]?.contains($0) == true }
+            guard !services.isEmpty else { return nil }
+            return Component(group: item.group, id: item.id, path: item.path, services: services)
+        })
+    }
+}
+
+struct Catalog {
+    var plan = Plan(components: [])
+    var warnings = [String]()
+    var unavailable = [String: String]()
 }
 
 struct Attempt {
@@ -21,6 +67,7 @@ struct Attempt {
 
 struct Report {
     let attempts: [Attempt]
+    let issue: String?
     func count(_ outcome: String) -> Int { attempts.filter { $0.outcome == outcome }.count }
 }
 
@@ -49,7 +96,7 @@ struct Engine {
 
     // Use private, short-lived files for stdin and stderr so neither can
     // block while we drain a large discovery or reset response on stdout.
-    private func run(includeMain: Bool, confirmed: Data? = nil) throws -> Output {
+    private func run(_ arguments: [String], confirmed: Data? = nil) throws -> Output {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -64,7 +111,7 @@ struct Engine {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
         process.arguments = [script.path, "--gui"] + (confirmed == nil ? ["--diagnose"] : [])
-            + (includeMain ? ["--include-main-apps"] : [])
+            + arguments
         let pipe = Pipe()
         process.standardInput = stdin
         process.standardOutput = pipe
@@ -74,27 +121,69 @@ struct Engine {
         process.waitUntilExit()
         let diagnostics = String(decoding: try Data(contentsOf: log), as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard process.terminationReason == .exit, !data.isEmpty else {
-            throw EngineError(message: diagnostics.isEmpty ? "Decodex stopped without returning results." : diagnostics)
-        }
-        return Output(data: data, diagnostics: diagnostics, status: process.terminationStatus)
+        let status = process.terminationReason == .exit ? process.terminationStatus : -1
+        return Output(data: data, diagnostics: diagnostics, status: status)
     }
 
-    func scan(includeMain: Bool) throws -> Plan {
-        let output = try run(includeMain: includeMain)
-        guard output.status == 0 else { throw EngineError(message: output.diagnostics) }
-        let components = try output.records(width: 3).map { Component(group: $0[0], id: $0[1], path: $0[2]) }
-        return Plan(data: output.data, components: components, warnings: output.diagnostics, includeMain: includeMain)
+    // Scan separately so one missing or invalid installation cannot block the others.
+    func scan(host: String? = nil) -> Catalog {
+        var catalog = Catalog()
+        var components = [Component]()
+        for group in ["computer-use", "skydive", "chatgpt", "codex", "claude-desktop", "host"] {
+            var args = ["--select", group + ":all"]
+            if group == "host" {
+                guard let host else { continue }
+                args += ["--host-app", host]
+            }
+            do {
+                let output = try run(args)
+                if output.status == 3 { continue }
+                guard output.status == 0 else { throw EngineError(message: output.diagnostics) }
+                let items = try output.records(width: 4).map { row -> Component in
+                    let tokens = row[3].split(separator: " ")
+                    let services = tokens.compactMap { Permission(rawValue: String($0)) }
+                    guard row[0] == group, !row[1].isEmpty, row[2].hasPrefix("/"),
+                          !services.isEmpty, services.count == tokens.count,
+                          Set(services).count == services.count else {
+                        throw EngineError(message: "Invalid component or permission list.")
+                    }
+                    return Component(group: group, id: row[1], path: row[2], services: services)
+                }
+                if !output.diagnostics.isEmpty { catalog.warnings.append(output.diagnostics) }
+                components += items
+            } catch {
+                catalog.unavailable[group] = error.localizedDescription
+            }
+        }
+        catalog.plan = Plan(components: components)
+        return catalog
     }
 
     func reset(_ plan: Plan) throws -> Report {
-        let output = try run(includeMain: plan.includeMain, confirmed: plan.data)
-        let attempts = try output.records(width: 4).map {
-            Attempt(id: $0[0], service: $0[1], outcome: $0[2], message: $0[3])
+        guard plan.attempts > 0, Set(plan.components.map(\.id)).count == plan.components.count else {
+            throw EngineError(message: "Select distinct components before resetting.")
         }
-        guard attempts.count == plan.attempts, output.status == (attempts.allSatisfy { $0.outcome == "success" } ? 0 : 1) else {
-            throw EngineError(message: "Incomplete results. Some permissions may have been reset.\n" + output.diagnostics)
+        let output = try run(plan.arguments, confirmed: plan.data)
+        return Self.validate(plan, data: output.data, status: output.status, diagnostics: output.diagnostics)
+    }
+
+    // Keep only the verified prefix after an interruption. Unreported attempts
+    // may have run, so they must never be counted as successes or retried.
+    static func validate(_ plan: Plan, data: Data, status: Int32, diagnostics: String) -> Report {
+        let expected = plan.components.flatMap { item in item.services.map { (item.id, $0.rawValue) } }
+        let fields = data.split(separator: 0, omittingEmptySubsequences: false).dropLast()
+        var attempts = [Attempt]()
+        for (id, service) in expected {
+            let i = attempts.count * 4
+            guard fields.count >= i + 4 else { break }
+            let row = fields[i..<(i+4)].map { String(decoding: $0, as: UTF8.self) }
+            guard row[0] == id, row[1] == service, ["success", "unknown", "error"].contains(row[2]) else { break }
+            attempts.append(Attempt(id: id, service: service, outcome: row[2], message: row[3]))
         }
-        return Report(attempts: attempts)
+        let complete = attempts.count == expected.count && fields.count == expected.count * 4
+            && data.last == 0 && status == (attempts.allSatisfy { $0.outcome == "success" } ? 0 : 1)
+        let message = data.isEmpty && status > 0 && !diagnostics.isEmpty ? diagnostics :
+            "Incomplete results. Received \(attempts.count) of \(expected.count) results. Other resets may have run. Review before retrying.\n" + diagnostics
+        return Report(attempts: attempts, issue: complete ? nil : message)
     }
 }

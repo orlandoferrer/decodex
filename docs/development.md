@@ -30,15 +30,15 @@ bash decodex.sh --diagnose --include-main-apps
 open build/Decodex.app
 ```
 
-Compare **Show Details** with each preview, switching **Include main ChatGPT and Codex apps** on for the second comparison. Use the same runtime directory for both interfaces. Choose **Reset Permissions…** and then **Cancel** in the confirmation dialog. Confirming the reset in a normal build runs real commands.
+In the GUI, choose **Select usual resets** and then **Review Reset…**. Compare the selected pairs with the first preview. Cancel, select the installed main apps too, and compare with the second preview. Cancel again. Try selecting only Skydive’s Microphone and check that Automation is absent. Confirming in a normal build runs real commands.
 
 ## Swift and Bash interface
 
-[Decodex.swift](../macos/Decodex.swift) owns the window, confirmation, and results. [Engine.swift](../macos/Engine.swift) runs the bundled [Bash script](../decodex.sh) on a background task. The internal `--gui` option is for communication between the two. Use the [public CLI options](../README.md#command-line) for terminal sessions.
+[Decodex.swift](../macos/Decodex.swift) owns the checkboxes, review sheet and results. [Engine.swift](../macos/Engine.swift) runs the bundled [Bash script](../decodex.sh) off the main thread.
 
-1. The initial scan uses `--gui --diagnose`. Each record contains a group (`computer`, `skydive`, or `main`), bundle ID, and resolved path. Every field ends with a NUL byte so paths can contain whitespace and newlines.
-2. After confirmation, the engine sends the original scan bytes on standard input to a fresh `--gui` invocation. Both calls use the same main-app option. Bash compares the complete ordered records byte for byte before starting any reset. Empty, truncated, extended, or changed input stops the run.
-3. Bash returns four NUL-terminated fields per attempt on standard output. These are the bundle ID, service, outcome (`success`, `unknown`, or `error`), and command output. Discovery warnings and diagnostics use standard error.
-4. The engine expects one result per service and component. Exit status 0 indicates all attempts succeeded. Status 1 with a complete mixed or failed report still produces a results screen. Missing or incomplete results require review because some commands may already have run.
+1. Scan groups independently using `--gui --diagnose --select AGENT:all`. Exit 3 indicates a missing agent. Other discovery errors disable the affected row with diagnostics. The terminal host requires an explicit path.
+2. Each component record has four NUL-terminated fields in order — group, bundle ID, physical path and space-separated service names. Swift filters the supported services using the selected checkboxes.
+3. On confirmation, Swift supplies the selected records on stdin and matching `--select` arguments. Bash rediscovers the selected groups and compares the exact ordered bytes before executing. A changed ID, path, service or helper list stops the run.
+4. Each result contains four NUL-terminated fields — bundle ID, service, outcome (`success`, `unknown`, or `error`) and command output. Swift verifies the ordered pairs and exit status. It retains the valid prefix of incomplete responses and leaves unreported attempts unresolved.
 
-When changing permission scope, keep the Bash service list, Swift attempt count, displayed labels, [discovery guide](discovery.md), and regression tests in sync.
+Use mocked resets for regression tests. Test live System & App Protection Override behavior separately on macOS 27.3 or later before making any claims about revocation.

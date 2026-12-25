@@ -91,6 +91,29 @@ class DecodexTests(unittest.TestCase):
     def resets(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
 
+    def test_protection_override_guidance_is_version_specific(self):
+        original = self.script.read_text()
+        for version, expected in (("14.7", False), ("27.2.1", False), ("27.3", True),
+                                  ("27.3.1", True), ("27.10", True), ("28.0", True),
+                                  ("unknown", False)):
+            with self.subTest(version=version):
+                self.script.write_text(original.replace("/usr/bin/sw_vers -productVersion",
+                                                        "echo " + version))
+                preview = self.run_script("--diagnose")
+                self.assertEqual(preview.returncode, 0, preview.stderr)
+                self.assertEqual("System & App Protection Override" in preview.stdout, expected)
+                self.assertEqual(self.resets(), [])
+        self.script.write_text(original.replace("/usr/bin/sw_vers -productVersion", "echo 27.3"))
+        cancelled = self.run_script(reply="n\n")
+        self.assertNotIn("Review remaining approvals", cancelled.stdout)
+        self.assertEqual(self.resets(), [])
+        result = self.run_script(reply="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Review remaining approvals", result.stdout)
+        self.assertEqual(len(self.resets()), 9)
+        self.assertEqual({line.split()[1] for line in self.resets()},
+                         {"Accessibility", "AppleEvents", "ScreenCapture"})
+
     def test_gui_requires_exact_preview_before_reset(self):
         command = ["/bin/bash", str(self.script), "--gui"]
         env = dict(os.environ, RESET_LOG=str(self.log), HOME=str(self.user_home),
@@ -127,8 +150,78 @@ class DecodexTests(unittest.TestCase):
         env = dict(os.environ, RESET_LOG=str(self.log), HOME=str(self.user_home),
                    CODEX_HOME=str(self.root / "codex home"), MISSING_ID="com.example.client",
                    FAIL_SERVICE="AppleEvents")
-        subprocess.run([check, self.script], env=env, check=True, timeout=15)
-        self.assertEqual(len(self.resets()), 20)
+        self.bundle(self.applications / "Claude.app", "com.anthropic.claudefordesktop")
+        host = self.root / "Test Terminal.app"
+        self.bundle(host, "com.apple.Terminal")
+        subprocess.run([check, self.script, host], env=env, check=True, timeout=15)
+        self.assertEqual(self.resets()[:4], [
+            "reset Microphone com.openai.sky.dive", "reset Microphone com.openai.sky.dive.agent",
+            "reset ScreenCapture com.anthropic.claudefordesktop", "reset Accessibility com.apple.Terminal"])
+        self.assertEqual(len(self.resets()), 24)
+
+    def test_mixed_selections_replace_defaults_and_deduplicate(self):
+        self.install_skydive(self.root / "codex home/skydive/Skydive.app")
+        self.install_main_apps()
+        args = ("--select", "skydive:microphone", "--select", "computer-use:accessibility",
+                "--select", "skydive:microphone", "--select", "chatgpt:screen-recording")
+        preview = self.run_script("--diagnose", *args)
+        self.assertNotIn("AppleEvents", preview.stdout)
+        self.assertNotIn("com.example.maincode", preview.stdout)
+        self.assertEqual(self.resets(), [])
+        result = self.run_script(*args, reply="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("[y/N]"), 1)
+        self.assertCountEqual(self.resets(), [
+            "reset Accessibility com.example.computeruse", "reset Accessibility com.example.worker",
+            "reset Accessibility com.example.client", "reset ScreenCapture com.example.mainchat",
+            "reset Microphone com.openai.sky.dive", "reset Microphone com.openai.sky.dive.agent"])
+
+    def test_claude_only_and_shared_host_require_opt_in(self):
+        claude = self.applications / "Claude.app"
+        self.bundle(claude, "com.anthropic.claudefordesktop")
+        self.bundle(claude / "Contents/Helpers/Unrelated.app", "com.example.unrelated")
+        host = self.root / "Renamed Terminal.app"
+        self.bundle(host, "com.apple.Terminal")
+        for path in (host, claude):
+            for option in ("--app", "--main-app"):
+                self.assertNotEqual(self.run_script(option, str(path), reply="y\n").returncode, 0)
+        self.assertNotIn("anthropic", self.run_script("--diagnose").stdout)
+        args = ("--select", "host:screen-recording", "--host-app", str(host))
+        cancelled = self.run_script(*args, reply="n\n")
+        self.assertIn("every tool", cancelled.stdout)
+        self.assertEqual(self.resets(), [])
+        result = self.run_script("--select", "claude-desktop:all", reply="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.resets(), ["reset Accessibility com.anthropic.claudefordesktop",
+                                         "reset ScreenCapture com.anthropic.claudefordesktop"])
+
+    def test_invalid_or_unavailable_selection_never_falls_back(self):
+        self.bundle(self.applications / "Claude.app", "com.example.wrong")
+        for args in [("bogus:all",), ("computer-use:microphone",), ("claude-desktop:automation",),
+                     ("computer-use:",), ("host:all",), ("claude-desktop:all",),
+                     ("computer-use:all", "--select", "skydive:accessibility"),
+                     ("computer-use:all", "--include-main-apps")]:
+            result = self.run_script("--select", *args, reply="y\n")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("[y/N]", result.stderr)
+        self.assertEqual(self.resets(), [])
+
+    def test_gui_cannot_change_permission_after_preview(self):
+        env = dict(os.environ, RESET_LOG=str(self.log), HOME=str(self.user_home),
+                   CODEX_HOME=str(self.root / "codex home"))
+        command = ["/bin/bash", self.script, "--gui", "--select"]
+        data = subprocess.check_output(command + ["computer-use:automation", "--diagnose"], env=env, stderr=subprocess.PIPE)
+        result = subprocess.run(command + ["computer-use:accessibility"], env=env, input=data, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.resets(), [])
+
+    def test_27_3_notice_only_for_selected_accessibility(self):
+        self.script.write_text(self.script.read_text().replace("/usr/bin/sw_vers -productVersion", "echo 27.3"))
+        result = self.run_script("--diagnose", "--select", "computer-use:automation")
+        self.assertNotIn("Protection Override", result.stdout)
+        result = self.run_script("--select", "computer-use:accessibility", reply="y\n", fail_service="*")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Review remaining approvals", result.stdout)
 
     def test_diagnose_lists_unique_valid_components_without_resets(self):
         result = self.run_script("--diagnose", "--app", str(self.app))

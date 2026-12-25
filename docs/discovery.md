@@ -12,7 +12,9 @@ The runtime directory defaults to `$HOME/.codex`. A nonempty `CODEX_HOME` in the
 | Computer Use helpers | Traverse nested `.app` and `.xpc` bundles under the selected Computer Use installation. |
 | Skydive | Check both `skydive/Skydive.app` in the runtime directory and `Contents/Resources/Skydive.app` inside each desktop app. |
 | Skydive helper | Check `Contents/SharedSupport/SkydiveHelper.app` inside each Skydive installation. |
-| Main apps | Include the desktop app IDs only when the switch is on or the CLI receives `--include-main-apps` or `--main-app PATH`. |
+| Main apps | Include the desktop app IDs only when selected in the app, explicitly selected in the CLI, or requested using `--include-main-apps` or `--main-app PATH`. |
+| Claude Desktop | Check `/Applications/Claude.app` and `~/Applications/Claude.app` for `com.anthropic.claudefordesktop`. Skip nested bundles. |
+| Claude Code CLI host | Use only a user-selected terminal or IDE app. The path determines the bundle ID. Decodex cannot verify which app the user previously authorized. |
 
 The CLI options `--app` and `--skydive-app` each replace automatic discovery for that runtime only. Each `--main-app` path adds a desktop app to check for bundled runtimes as well as its own ID. Automatic desktop app discovery remains enabled.
 
@@ -25,6 +27,6 @@ The CLI options `--app` and `--skydive-app` each replace automatic discovery for
 
 ## Reset scope
 
-Every target gets `Accessibility`, `ScreenCapture` (Screen Recording), and `AppleEvents` (Automation). Only the two Skydive IDs also get `Microphone` for voice. [OpenAI’s Skydive setup guide](https://help.openai.com/en/articles/20001745-using-skydive-on-your-mac) describes the feature’s permissions. Decodex attempts the same services for the helper even when it has no separate grant.
+Each selection applies to all IDs in its group. All groups support `Accessibility` and `ScreenCapture` (Screen Recording). OpenAI groups also support `AppleEvents` (Automation). Only the two Skydive IDs support `Microphone` for voice. [OpenAI’s Skydive setup guide](https://help.openai.com/en/articles/20001745-using-skydive-on-your-mac) describes the feature’s permissions. Decodex attempts the same selected services for the helper even when it has no separate grant.
 
 Decodex uses only these named services. It does not uninstall apps, disable macOS security protections, or perform an unrestricted reset of all permissions.
