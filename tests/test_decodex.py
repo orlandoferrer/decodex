@@ -21,6 +21,12 @@ class DecodexTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.applications = self.root / "Applications"
         self.user_home = self.root / "home"
+        self.command_dir = self.user_home / ".local/bin"
+        self.command_dir.mkdir(parents=True)
+        self.environment = dict(os.environ, HOME=str(self.user_home),
+                                CODEX_HOME=str(self.root / "codex home"),
+                                CUA_HOME=str(self.user_home / ".cua"),
+                                PATH=f"{self.root}/bin:/usr/bin:/bin:/usr/sbin:/sbin")
         self.app = self.root / "codex home" / "computer-use" / "Codex Computer Use.app"
         self.bundle(self.app, "com.example.computeruse")
         helpers = self.app / "Contents" / "SharedSupport"
@@ -62,11 +68,8 @@ class DecodexTests(unittest.TestCase):
             plistlib.dump({"CFBundleIdentifier": identifier}, stream)
 
     def run_script(self, *args, reply=None, fail_service="", missing_id="", cwd=None):
-        env = dict(os.environ, RESET_LOG=str(self.log), FAIL_SERVICE=fail_service,
+        env = dict(self.environment, RESET_LOG=str(self.log), FAIL_SERVICE=fail_service,
                    MISSING_ID=missing_id)
-        env["HOME"] = str(self.user_home)
-        # Exercise the default CODEX_HOME discovery path as well as --app.
-        env["CODEX_HOME"] = str(self.root / "codex home")
         command = ["/bin/bash", str(self.script), *args]
         if reply is None:
             return subprocess.run(command, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
@@ -90,6 +93,26 @@ class DecodexTests(unittest.TestCase):
 
     def resets(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def cua_command(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('#!/bin/bash\ntouch "$HOME/cua-was-run"\nexit 1\n')
+        path.chmod(0o755)
+        self.addCleanup(lambda: self.assertFalse((self.user_home / "cua-was-run").exists()))
+        return path
+
+    def install_cua(self):
+        driver = self.applications / "CuaDriver.app"
+        spaces = self.user_home / "Applications/Cua Spaces.app"
+        daemon = self.applications / "Cua Spacesd.app"
+        self.bundle(driver, "com.trycua.driver")
+        self.bundle(spaces, "com.trycua.spaces.macos")
+        self.bundle(daemon, "com.trycua.cua-env-driver")
+        driver_cli = self.cua_command(driver / "Contents/MacOS/cua-driver")
+        (self.command_dir / "cua-driver").symlink_to(driver_cli)
+        cli = self.cua_command(spaces / "Contents/MacOS/cua")
+        (self.command_dir / "cua").symlink_to(cli)
+        return driver, spaces, daemon
 
     def test_protection_override_guidance_is_version_specific(self):
         original = self.script.read_text()
@@ -116,8 +139,7 @@ class DecodexTests(unittest.TestCase):
 
     def test_gui_requires_exact_preview_before_reset(self):
         command = ["/bin/bash", str(self.script), "--gui"]
-        env = dict(os.environ, RESET_LOG=str(self.log), HOME=str(self.user_home),
-                   CODEX_HOME=str(self.root / "codex home"))
+        env = dict(self.environment, RESET_LOG=str(self.log))
 
         def invoke(*args, data=b""):
             return subprocess.run(command + list(args), input=data, capture_output=True,
@@ -137,27 +159,71 @@ class DecodexTests(unittest.TestCase):
         self.assertEqual(result.stdout.count(b"\0success\0"), 15)
         self.assertEqual(len(self.resets()), 15)
 
+    def compile_engine_check(self):
+        repo = Path(__file__).resolve().parents[1]
+        check = self.root / "check"
+        subprocess.run(["swiftc", repo / "macos/Engine.swift", repo / "tests/EngineCheck.swift",
+                        "-o", check], check=True, timeout=120)
+        return check
+
+    @unittest.skipUnless(shutil.which("swiftc"), "requires Swift compiler")
+    def test_launch_scan_is_read_only_and_keeps_missing_options_visible(self):
+        check = self.compile_engine_check()
+        trace = self.root / "scan.log"
+        self.script.write_text('printf "%s\\n" "$*" >> "$SCAN_LOG"\n' + self.script.read_text())
+        env = dict(self.environment, RESET_LOG=str(self.log), SCAN_LOG=str(trace))
+        groups = ["computer-use", "skydive", "chatgpt", "codex", "claude-desktop",
+                  "cua-driver", "cua-spaces", "cua-spacesd", "cua-cli"]
+
+        def scan(expected):
+            trace.write_text("")
+            result = subprocess.run([check, self.script, "--scan"], env=env, check=True,
+                                    text=True, capture_output=True, timeout=15)
+            self.assertEqual(trace.read_text().splitlines(),
+                             [f"--gui --diagnose --select {group}:all" for group in groups])
+            self.assertEqual(result.stdout.splitlines(),
+                             [f"{group} {expected.get(group, 'Not found')}" for group in groups])
+            self.assertEqual(self.resets(), [])
+
+        shutil.rmtree(self.app)
+        scan({})
+        self.bundle(self.applications / "Claude.app", "com.example.wrong")
+        self.bundle(self.applications / "CuaDriver.app", "com.trycua.driver")
+        self.cua_command(self.command_dir / "cua")
+        scan({"claude-desktop": "Unavailable", "cua-driver": "Available",
+              "cua-cli": "Review in System Settings"})
+        shutil.rmtree(self.applications / "CuaDriver.app")
+        (self.command_dir / "cua").unlink()
+        spaces = self.user_home / "Applications/Cua Spaces.app"
+        self.bundle(spaces, "com.trycua.spaces.macos")
+        self.cua_command(spaces / "Contents/MacOS/cua")
+        scan({"claude-desktop": "Unavailable", "cua-spaces": "Available",
+              "cua-cli": "Included with Cua Spaces"})
+
     @unittest.skipUnless(shutil.which("swiftc"), "requires Swift compiler")
     def test_swift_engine_with_mocked_resets(self):
         sky = self.root / "codex home" / "skydive" / "Skydive.app"
         self.bundle(sky, "com.openai.sky.dive")
         self.bundle(sky / "Contents/SharedSupport/SkydiveHelper.app", "com.openai.sky.dive.agent")
         self.bundle(self.applications / "ChatGPT.app", "com.example.main")
-        repo = Path(__file__).resolve().parents[1]
-        check = self.root / "check"
-        subprocess.run(["swiftc", repo / "macos/Engine.swift", repo / "tests/EngineCheck.swift",
-                        "-o", check], check=True, timeout=120)
-        env = dict(os.environ, RESET_LOG=str(self.log), HOME=str(self.user_home),
-                   CODEX_HOME=str(self.root / "codex home"), MISSING_ID="com.example.client",
+        check = self.compile_engine_check()
+        env = dict(self.environment, RESET_LOG=str(self.log), MISSING_ID="com.example.client",
                    FAIL_SERVICE="AppleEvents")
         self.bundle(self.applications / "Claude.app", "com.anthropic.claudefordesktop")
         host = self.root / "Test Terminal.app"
         self.bundle(host, "com.apple.Terminal")
-        subprocess.run([check, self.script, host], env=env, check=True, timeout=15)
+        self.install_cua()
+        self.cua_command(self.user_home / ".cua/host/bin/cua-spacesd")
+        custom = self.root / "Cua Viewer.app"
+        self.bundle(custom, "com.trycua.cua-viewer")
+        subprocess.run([check, self.script, host, custom], env=env, check=True, timeout=15)
         self.assertEqual(self.resets()[:4], [
             "reset Microphone com.openai.sky.dive", "reset Microphone com.openai.sky.dive.agent",
             "reset ScreenCapture com.anthropic.claudefordesktop", "reset Accessibility com.apple.Terminal"])
-        self.assertEqual(len(self.resets()), 24)
+        self.assertEqual(self.resets()[24:], [
+            "reset Accessibility com.trycua.driver", "reset AppleEvents com.trycua.driver",
+            "reset ScreenCapture com.trycua.spaces.macos", "reset Accessibility com.trycua.cua-env-driver",
+            "reset ScreenCapture com.trycua.cua-viewer", "reset ScreenCapture com.apple.Terminal"])
 
     def test_mixed_selections_replace_defaults_and_deduplicate(self):
         self.install_skydive(self.root / "codex home/skydive/Skydive.app")
@@ -195,6 +261,194 @@ class DecodexTests(unittest.TestCase):
         self.assertEqual(self.resets(), ["reset Accessibility com.anthropic.claudefordesktop",
                                          "reset ScreenCapture com.anthropic.claudefordesktop"])
 
+    def test_cua_is_separate_from_openai_and_shared_hosts(self):
+        driver, spaces, _ = self.install_cua()
+        self.install_main_apps()
+        for args in ((), ("--include-main-apps",), ("--select", "computer-use:all")):
+            result = self.run_script("--diagnose", *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("com.trycua.", result.stdout)
+        for args in (("--app", str(driver)), ("--main-app", str(spaces)),
+                     ("--host-app", str(driver), "--select", "host:all")):
+            result = self.run_script(*args, reply="y\n")
+            self.assertNotEqual(result.returncode, 0, args)
+            self.assertNotIn("[y/N]", result.stderr)
+        self.assertEqual(self.resets(), [])
+
+    def test_cua_combined_once_per_owner_and_only_after_confirmation(self):
+        driver, spaces, _ = self.install_cua()
+        self.bundle(driver / "Contents/Helpers/Other.app", "com.example.unrelated")
+        self.bundle(spaces / "Contents/Helpers/CuaDriver.app", "com.trycua.driver.local")
+        self.bundle(self.applications / "Cua Viewer.app", "com.trycua.cua-viewer")
+        self.bundle(self.applications / "Cua Spaces.app", "com.trycua.spaces.macos")
+        self.bundle(self.applications / "Cua Env Driver.app", "com.trycua.cua-env-driver")
+        args = ("--select", "cua:all")
+        preview = self.run_script(*args, "--diagnose")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("8 reset attempt(s)", preview.stdout)
+        self.assertIn("stop Cua services", preview.stdout)
+        self.assertEqual(preview.stdout.count("com.trycua.spaces.macos"), 1)
+        cancelled = self.run_script(*args, reply="\n")
+        self.assertIn("Cancelled.", cancelled.stdout)
+        self.assertEqual(self.resets(), [])
+        result = self.run_script(*args, reply="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("[y/N]"), 1)
+        self.assertCountEqual(self.resets(), [
+            f"reset {service} {identifier}"
+            for identifier in ["com.trycua.driver", "com.trycua.spaces.macos", "com.trycua.cua-env-driver"]
+            for service in ["Accessibility", "ScreenCapture", "AppleEvents"]
+            if not (identifier == "com.trycua.cua-env-driver" and service == "AppleEvents")
+        ])
+
+    def test_cua_driver_alone_and_legacy_bundles_are_scoped(self):
+        self.bundle(self.applications / "CuaDriver.app", "com.trycua.driver")
+        preview = self.run_script("--select", "cua:all", "--diagnose")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("3 reset attempt(s)", preview.stdout)
+        self.bundle(self.user_home / "Applications/CuaDriver.app", "com.trycua.cuadriver")
+        self.bundle(self.applications / "CuaDriverRs.app", "com.trycua.cuadriverrs")
+        self.bundle(self.applications / "CuaDriverLocal.app", "com.trycua.driver.local")
+        self.bundle(self.user_home / "Applications/Cua Spaces Local.app", "com.trycua.spaces.macos.local")
+        result = self.run_script("--select", "cua-driver:automation", "--select", "cua-driver:automation",
+                                 "--select", "cua-spaces:accessibility", reply="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("[y/N]"), 1)
+        self.assertCountEqual(self.resets(), [
+            "reset AppleEvents com.trycua.driver", "reset AppleEvents com.trycua.cuadriver",
+            "reset AppleEvents com.trycua.cuadriverrs", "reset AppleEvents com.trycua.driver.local",
+            "reset Accessibility com.trycua.spaces.macos.local"])
+
+    def test_cua_driver_symlink_and_unbundled_host_service(self):
+        moved = self.root / "Moved Driver.app"
+        self.bundle(moved, "com.trycua.driver")
+        driver = self.cua_command(moved / "Contents/MacOS/cua-driver")
+        (self.command_dir / "cua-driver").symlink_to(driver)
+        standalone = self.cua_command(self.user_home / ".cua/host/bin/cua-spacesd")
+        service = self.run_script("--select", "cua-spacesd:all", reply="y\n")
+        self.assertEqual(service.returncode, 3, service.stderr)
+        self.assertIn(str(standalone), service.stderr)
+        self.assertNotIn("[y/N]", service.stderr)
+        self.assertEqual(self.resets(), [])
+        result = self.run_script("--select", "cua:all", reply="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Moved Driver.app", result.stdout)
+        self.assertIn("Skipped", result.stderr)
+        self.assertIn(str(standalone), result.stderr)
+        self.assertEqual(self.resets(), [f"reset {s} com.trycua.driver"
+                                         for s in ("Accessibility", "ScreenCapture", "AppleEvents")])
+
+    def test_bundled_cua_cli_targets_only_its_enclosing_app(self):
+        self.install_cua()
+        args = ("--select", "cua-cli:screen-recording")
+        preview = self.run_script(*args, "--diagnose")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("Cua Spaces.app", preview.stdout)
+        self.assertIn("entire app", preview.stdout)
+        self.assertIn("Local Network", preview.stdout)
+        self.assertNotIn("com.trycua.cua", preview.stdout)
+        self.assertEqual(self.resets(), [])
+        result = self.run_script(*args, reply="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.resets(), ["reset ScreenCapture com.trycua.spaces.macos"])
+
+    def test_cua_shortcut_deduplicates_a_cli_in_another_copy_by_id(self):
+        self.install_cua()
+        another = self.root / "Different Copy.app"
+        self.bundle(another, "com.trycua.spaces.macos")
+        cli = self.cua_command(another / "Contents/MacOS/cua")
+        (self.root / "bin").mkdir()
+        (self.root / "bin/cua").symlink_to(cli)
+        result = self.run_script("--select", "cua:all", reply="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.resets()), 8)
+        self.assertEqual(len(set(self.resets())), 8)
+        self.assertNotIn("Different Copy.app", result.stdout)
+
+    def test_cua_shortcut_handles_no_apps_and_a_cli_only_install(self):
+        args = ("--select", "cua:all")
+        missing = self.run_script(*args, reply="y\n")
+        self.assertEqual(missing.returncode, 3, missing.stderr)
+        self.assertNotIn("[y/N]", missing.stderr)
+        self.assertEqual(self.resets(), [])
+        bundle = self.root / "CLI.app"
+        self.bundle(bundle, "com.trycua.cua")
+        cli = self.cua_command(bundle / "Contents/MacOS/cua")
+        (self.command_dir / "cua").symlink_to(cli)
+        result = self.run_script(*args, reply="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.resets(), [f"reset {s} com.trycua.cua"
+                                         for s in ("Accessibility", "ScreenCapture", "AppleEvents")])
+
+    def test_standalone_cua_cli_never_runs_or_implicitly_selects_a_host(self):
+        self.cua_command(self.root / "bin/cua")
+        for agent in ("cua:all", "cua-cli:all"):
+            result = self.run_script("--select", agent, "--select", "computer-use:all", reply="y\n")
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertIn("No enclosing Cua app", result.stderr)
+            self.assertIn("--host-app", result.stderr)
+            self.assertNotIn("[y/N]", result.stderr)
+        self.install_cua()  # The standalone command in PATH still takes precedence.
+        result = self.run_script("--select", "cua-cli:all", reply="y\n")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(self.resets(), [])
+        host = self.root / "Terminal.app"
+        self.bundle(host, "com.apple.Terminal")
+        result = self.run_script("--select", "host:accessibility", "--host-app", str(host), reply="y\n")
+        self.assertIn("every tool", result.stdout)
+        self.assertEqual(self.resets(), ["reset Accessibility com.apple.Terminal"])
+
+    def test_manual_cua_target_requires_exact_vendor_namespace_and_selection(self):
+        custom = self.root / "Renamed Cua.app"
+        self.bundle(custom, "com.trycua.cua-viewer")
+        self.bundle(custom / "Contents/Helpers/Nested.app", "com.trycua.other")
+        other = self.root / "Other.app"
+        self.bundle(other, "com.trycua-lookalike.viewer")
+        for args in (("--cua-app", str(custom)), ("--select", "cua-app:all"),
+                     ("--select", "cua-app:all", "--cua-app", str(other)),
+                     ("--select", "cua-app:all", "--cua-app", str(custom), "--cua-app", str(other)),
+                     ("--select", "cua-app:all", "--cua-app", str(custom / "Contents")),
+                     ("--select", "cua-app:microphone", "--cua-app", str(custom))):
+            result = self.run_script(*args, reply="y\n")
+            self.assertEqual(result.returncode, 2, args)
+            self.assertNotIn("[y/N]", result.stderr)
+        self.assertEqual(self.resets(), [])
+        result = self.run_script("--select", "cua-app:screen-recording", "--cua-app", str(custom), reply="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.resets(), ["reset ScreenCapture com.trycua.cua-viewer"])
+
+    def test_missing_invalid_or_conflicting_cua_selection_stops_every_reset(self):
+        self.bundle(self.applications / "CuaDriver.app", "com.trycua.spaces.macos")
+        daemon = self.applications / "Cua Spacesd.app"
+        self.bundle(daemon, "com.trycua.cua-env-driver")
+        unrelated = self.root / "Unrelated.app"
+        self.bundle(unrelated, "com.example.unrelated")
+        (self.command_dir / "cua").symlink_to(self.cua_command(unrelated / "Contents/MacOS/cua"))
+        for args in (("cua:all",), ("cua:screen-recording",), ("cua-driver:all",),
+                     ("cua-cli:all",), ("cua-spaces:accessibility",), ("cua-driver:microphone",),
+                     ("cua-spacesd:automation",), ("cua-app:automation", "--cua-app", str(daemon)),
+                     ("cua-spacesd:all", "--select", "cua-app:all", "--cua-app", str(daemon))):
+            result = self.run_script("--select", "computer-use:all", "--select", *args, reply="y\n")
+            self.assertNotEqual(result.returncode, 0, args)
+            self.assertNotIn("[y/N]", result.stderr)
+        self.assertEqual(self.resets(), [])
+
+    def test_gui_rejects_cua_cli_owner_change_after_preview(self):
+        link = self.command_dir / "cua"
+        env = dict(self.environment, RESET_LOG=str(self.log))
+        command = ["/bin/bash", self.script, "--gui", "--select", "cua-cli:all"]
+        for name in ("First.app", "Second.app"):
+            owner = self.root / name
+            self.bundle(owner, "com.trycua.spaces.macos")
+            link.symlink_to(self.cua_command(owner / "Contents/MacOS/cua"))
+            if name == "First.app":
+                data = subprocess.check_output(command + ["--diagnose"], env=env)
+                link.unlink()
+        result = subprocess.run(command, env=env, input=data, capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"components changed", result.stderr)
+        self.assertEqual(self.resets(), [])
+
     def test_invalid_or_unavailable_selection_never_falls_back(self):
         self.bundle(self.applications / "Claude.app", "com.example.wrong")
         for args in [("bogus:all",), ("computer-use:microphone",), ("claude-desktop:automation",),
@@ -207,8 +461,7 @@ class DecodexTests(unittest.TestCase):
         self.assertEqual(self.resets(), [])
 
     def test_gui_cannot_change_permission_after_preview(self):
-        env = dict(os.environ, RESET_LOG=str(self.log), HOME=str(self.user_home),
-                   CODEX_HOME=str(self.root / "codex home"))
+        env = dict(self.environment, RESET_LOG=str(self.log))
         command = ["/bin/bash", self.script, "--gui", "--select"]
         data = subprocess.check_output(command + ["computer-use:automation", "--diagnose"], env=env, stderr=subprocess.PIPE)
         result = subprocess.run(command + ["computer-use:accessibility"], env=env, input=data, capture_output=True)

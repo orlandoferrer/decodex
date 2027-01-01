@@ -12,18 +12,25 @@ struct Decodex: App {
 }
 
 private let titles = ["computer-use": "Computer Use", "skydive": "Skydive", "chatgpt": "ChatGPT",
-                      "codex": "Codex", "claude-desktop": "Claude Desktop", "host": "Claude Code CLI"]
+                      "codex": "Codex", "claude-desktop": "Claude Desktop", "host": "Shared CLI host",
+                      "cua-driver": "Cua Driver", "cua-spaces": "Cua Spaces", "cua-spacesd": "Standalone Cua Spacesd",
+                      "cua-cli": "Cua CLI", "cua-app": "Other Cua app"]
 
 struct ResetView: View {
+    private enum Activity { case starting, scanning, ready, resetting }
+
     @State private var catalog = Catalog()
     @State private var choices = [String: Set<Permission>]()
     @State private var expanded: Set<String> = ["skydive"]
     @State private var host: String?
-    @State private var busy = false
+    @State private var cuaApp: String?
+    @State private var showCua = true
+    @State private var activity = Activity.starting
     @State private var review = false
     @State private var details = false
     @State private var report: Report?
     @State private var failure: String?
+    private var busy: Bool { activity != .ready }
     private var plan: Plan { catalog.plan.selecting(choices) }
     private var needsReview: Bool {
         ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 27, minorVersion: 3, patchVersion: 0))
@@ -34,49 +41,58 @@ struct ResetView: View {
     }
 
     private func scan(keepingChoices: Bool = false) {
-        guard !busy else { return }
-        guard let engine else { failure = "Missing reset script. Rebuild Decodex."; return }
-        busy = true
+        guard activity == .starting || activity == .ready else { return }
+        guard let engine else {
+            failure = "Missing reset script. Rebuild Decodex."
+            activity = .ready
+            return
+        }
+        activity = .scanning
         failure = nil
         report = nil
-        let path = host
-        if !keepingChoices { choices = [:] }
+        let path = host, cuaPath = cuaApp
+        if !keepingChoices {
+            choices = [:]
+            showCua = true
+        }
         Task {
-            let result = await Task.detached { engine.scan(host: path) }.value
+            let result = await Task.detached { engine.scan(host: path, cuaApp: cuaPath) }.value
             for group in Array(choices.keys) {
-                if catalog.plan.components.filter({ $0.group == group }).map(\.path) !=
-                    result.plan.components.filter({ $0.group == group }).map(\.path) {
+                if catalog.plan.components.filter({ $0.group == group }) !=
+                    result.plan.components.filter({ $0.group == group }) {
                     choices[group] = nil
                 }
             }
             catalog = result
-            busy = false
+            activity = .ready
         }
     }
 
     private func reset() {
         let confirmed = plan
         guard let engine, !busy, confirmed.attempts > 0 else { return }
-        busy = true
+        activity = .resetting
         Task {
             do {
                 report = try await Task.detached { try engine.reset(confirmed) }.value
             } catch {
                 report = Report(attempts: [], issue: error.localizedDescription)
             }
-            busy = false
+            activity = .ready
         }
     }
 
-    private func chooseHost() {
+    private func chooseApp(for group: String) {
         let picker = NSOpenPanel()
         picker.allowedContentTypes = [.applicationBundle]
-        picker.prompt = "Choose terminal or IDE"
-        picker.message = "Choose the app you granted access to for Claude Code. This affects every tool using it."
+        picker.prompt = "Choose App"
+        picker.message = group == "host" ?
+            "Choose the terminal or IDE that macOS lists for Claude Code or Cua. This affects every tool using it." :
+            "Choose a Cua app with a com.trycua.* bundle ID. Only the selected app’s permissions will be listed."
         guard picker.runModal() == .OK, let url = picker.url else { return }
-        choices["host"] = nil
-        host = url.path
-        expanded.insert("host")
+        choices[group] = nil
+        if group == "host" { host = url.path } else { cuaApp = url.path }
+        expanded.insert(group)
         scan(keepingChoices: true)
     }
 
@@ -91,15 +107,17 @@ struct ResetView: View {
         let items = catalog.plan.components.filter { $0.group == group }
         let permissions = items.first?.services ?? []
         let count = choices[group]?.count ?? 0
-        let name = group == "host" ? (items.first?.name ?? "Claude Code CLI") : titles[group]!
-        let problem = catalog.unavailable[group]
+        let manual = group == "host" || group == "cua-app"
+        let path = group == "host" ? host : cuaApp
+        let name = (manual ? items.first?.name : nil) ?? titles[group]!
+        let reason = catalog.disabled[group]
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 9) {
                 if permissions.isEmpty {
-                    Toggle(name, isOn: .constant(false)).disabled(true)
+                    Toggle(name, isOn: .constant(false))
+                        .foregroundStyle(.secondary).disabled(true)
                     Spacer()
-                    Text(problem != nil ? "Unavailable" : group == "host" ? "Shared host" : "Not found")
-                        .foregroundStyle(.secondary)
+                    if let reason { Text(reason.label).foregroundStyle(.secondary) }
                 } else {
                     Toggle(name, sources: permissions.map { binding(group, $0) }, isOn: \.self)
                         .fontWeight(.medium)
@@ -114,14 +132,20 @@ struct ResetView: View {
                         }.contentShape(Rectangle()).foregroundStyle(.secondary)
                     }.buttonStyle(.plain).accessibilityLabel("Permissions for \(name)")
                 }
-                if group == "host" {
-                    Button(host == nil ? "Choose App…" : "Change…") { chooseHost() }
-                    if host != nil {
-                        Button("Remove") { host = nil; choices["host"] = nil; scan(keepingChoices: true) }
+                if manual {
+                    Button(path == nil ? "Choose App…" : "Change…") { chooseApp(for: group) }
+                    if path != nil {
+                        Button("Remove") {
+                            if group == "host" { host = nil } else { cuaApp = nil }
+                            choices[group] = nil
+                            scan(keepingChoices: true)
+                        }
                     }
                 }
             }
-            if let problem { Text(problem).foregroundStyle(.red).textSelection(.enabled) }
+            if case .unavailable(let problem) = reason {
+                Text(problem).foregroundStyle(.red).textSelection(.enabled)
+            }
             if expanded.contains(group) && !permissions.isEmpty {
                 LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 9) {
                     ForEach(permissions, id: \.self) { permission in
@@ -131,14 +155,46 @@ struct ResetView: View {
             }
             if count > 0 || (group == "host" && host != nil) {
                 if group == "host" {
-                    Text("Shared app. This affects every tool using \(name), including tools unrelated to Claude Code.").foregroundStyle(.orange)
+                    Text("This affects every tool using \(name).").foregroundStyle(.orange)
                 } else if group == "claude-desktop" {
                     Text("May affect Quick Entry and Quick Write.").foregroundStyle(.secondary)
                 } else if group == "chatgpt" || group == "codex" {
                     Text("May affect screenshots and Work with Apps.").foregroundStyle(.secondary)
+                } else if group == "cua-spaces" {
+                    Text("Review Local Network separately in Privacy & Security.").foregroundStyle(.secondary)
                 }
             }
         }.toggleStyle(.checkbox).padding(.vertical, 12)
+    }
+
+    private func agentRows(_ groups: [String]) -> some View {
+        ForEach(groups, id: \.self) { group in
+            if group != groups.first { Divider() }
+            agent(group)
+        }
+    }
+
+    private var cuaSection: some View {
+        let cliOwner = catalog.plan.components.first { $0.group == "cua-cli" }
+        let selected = plan.components.filter { $0.group.hasPrefix("cua-") }.count
+        return DisclosureGroup(isExpanded: $showCua) {
+            VStack(alignment: .leading, spacing: 0) {
+                agentRows(Catalog.cuaGroups + ["cua-app"])
+                if !catalog.cuaNotes.isEmpty {
+                    Text(catalog.cuaNotes.joined(separator: "\n")).textSelection(.enabled)
+                        .font(.callout).fixedSize(horizontal: false, vertical: true).padding(.bottom, 8)
+                }
+                Text(cliOwner.map { "The cua CLI selection applies to the whole \($0.name) app." } ??
+                     "For the cua CLI, choose the app listed in Privacy & Security. Use Shared CLI host below for a terminal or IDE.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 12)
+            }.panel().padding(.top, 5)
+        } label: {
+            HStack {
+                Text("Cua").bold()
+                if selected > 0 { Text("· \(selected) selected").foregroundStyle(.secondary) }
+            }
+        }.padding(.top, 5)
     }
 
     private var selection: some View {
@@ -146,33 +202,50 @@ struct ResetView: View {
             HStack {
                 Text("Agents").bold()
                 Spacer()
-                Button("Select usual resets") {
-                    choices = [:]
-                    for item in catalog.plan.components where ["computer-use", "skydive"].contains(item.group) {
-                        choices[item.group] = Set(item.services)
-                    }
-                }
-                Button("Clear All") { choices = [:] }
+                Button("Select usual resets") { choices = catalog.plan.usualChoices }
+                    .disabled(catalog.plan.usualChoices.isEmpty)
+                Button("Select Cua only") {
+                    choices = catalog.plan.cuaChoices
+                    showCua = true
+                }.disabled(catalog.plan.cuaChoices.isEmpty)
+                Button("Clear All") { choices = [:] }.disabled(plan.attempts == 0)
             }.buttonStyle(.link)
             VStack(spacing: 0) {
-                agent("computer-use")
-                Divider()
-                agent("skydive")
+                agentRows(Catalog.usualGroups)
             }.panel()
+            cuaSection
             Text("Main apps and shared hosts").bold().padding(.top, 5)
             VStack(spacing: 0) {
-                agent("chatgpt")
-                Divider()
-                agent("codex")
-                Divider()
-                agent("claude-desktop")
-                Divider()
-                agent("host")
+                agentRows(Catalog.mainGroups + ["host"])
+                Text("For Claude Code or Cua, choose a terminal or IDE only if macOS lists it as the permission owner.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 12)
             }.panel()
             if !catalog.warnings.isEmpty {
                 DisclosureGroup("Scan notes") {
                     Text(catalog.warnings.joined(separator: "\n")).textSelection(.enabled)
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var status: some View {
+        switch activity {
+        case .starting, .scanning:
+            ProgressView().controlSize(.small)
+            Text("Scanning for installed apps…")
+        case .resetting:
+            ProgressView().controlSize(.small)
+            Text("Resetting permissions…")
+        case .ready:
+            if failure != nil {
+                Text("Scan failed")
+            } else if plan.attempts == 0 {
+                let count = catalog.availableCount
+                Text("Scan complete · \(count) option\(count == 1 ? "" : "s") available")
+            } else {
+                Text("\(plan.attempts) reset attempt\(plan.attempts == 1 ? "" : "s") · \(plan.components.count) component\(plan.components.count == 1 ? "" : "s")")
             }
         }
     }
@@ -208,8 +281,7 @@ struct ResetView: View {
             Divider()
             HStack {
                 Button("Scan Again", systemImage: "arrow.clockwise") { scan() }.labelStyle(.iconOnly).help("Scan again and clear selections")
-                if busy { ProgressView().controlSize(.small) }
-                else { Text("\(plan.attempts) reset attempt\(plan.attempts == 1 ? "" : "s") · \(plan.components.count) component\(plan.components.count == 1 ? "" : "s")").foregroundStyle(.secondary) }
+                status.foregroundStyle(.secondary)
                 Spacer()
                 Button(report == nil ? "Cancel" : "Done") { NSApp.terminate(nil) }.keyboardShortcut(.cancelAction)
                 if report == nil {
@@ -292,6 +364,9 @@ struct Details: View {
                 }
                 if plan.components.contains(where: { $0.group == "claude-desktop" }) {
                     Text("Claude Desktop resets may affect Quick Entry and Quick Write.")
+                }
+                if plan.includesCua {
+                    Text("Stop Cua services first. This affects every client sharing the selected Cua apps.")
                 }
                 if needsReview { Text("Verify System & App Protection Override in System Settings afterward.") }
                 HStack {

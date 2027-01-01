@@ -1,6 +1,6 @@
 import Foundation
 
-struct Component: Identifiable {
+struct Component: Identifiable, Equatable {
     let group: String
     let id: String
     let path: String
@@ -23,6 +23,18 @@ enum Permission: String, CaseIterable {
 struct Plan {
     let components: [Component]
     var attempts: Int { components.reduce(0) { $0 + $1.services.count } }
+    var includesCua: Bool { components.contains { $0.group.hasPrefix("cua-") } }
+    var usualChoices: [String: Set<Permission>] { allPermissions(for: Catalog.usualGroups) }
+    var cuaChoices: [String: Set<Permission>] { allPermissions(for: Catalog.cuaGroups) }
+
+    private func allPermissions(for groups: [String]) -> [String: Set<Permission>] {
+        var choices = [String: Set<Permission>]()
+        for item in components where groups.contains(item.group) {
+            choices[item.group] = Set(item.services)
+        }
+        return choices
+    }
+
     var data: Data {
         var result = Data()
         for item in components {
@@ -39,6 +51,7 @@ struct Plan {
         var seen = Set<String>()
         for item in components where seen.insert(item.group).inserted {
             if item.group == "host" { args += ["--host-app", item.path] }
+            if item.group == "cua-app" { args += ["--cua-app", item.path] }
             for permission in item.services {
                 args += ["--select", item.group + ":" + permission.option]
             }
@@ -56,9 +69,30 @@ struct Plan {
 }
 
 struct Catalog {
+    // The UI always lists these groups, including those missing from the plan.
+    static let usualGroups = ["computer-use", "skydive"]
+    static let mainGroups = ["chatgpt", "codex", "claude-desktop"]
+    static let cuaGroups = ["cua-driver", "cua-spaces", "cua-spacesd", "cua-cli"]
+    static let automaticGroups = usualGroups + mainGroups + cuaGroups
+
+    enum DisabledReason: Equatable {
+        case notFound, manualReview, sharedWith(String), unavailable(String)
+
+        var label: String {
+            switch self {
+            case .notFound: return "Not found"
+            case .manualReview: return "Review in System Settings"
+            case .sharedWith(let name): return "Included with \(name)"
+            case .unavailable: return "Unavailable"
+            }
+        }
+    }
+
     var plan = Plan(components: [])
+    var availableCount: Int { Set(plan.components.map(\.group)).count }
     var warnings = [String]()
-    var unavailable = [String: String]()
+    var disabled = [String: DisabledReason]()
+    var cuaNotes = [String]()
 }
 
 struct Attempt {
@@ -126,18 +160,32 @@ struct Engine {
     }
 
     // Scan separately so one missing or invalid installation cannot block the others.
-    func scan(host: String? = nil) -> Catalog {
+    func scan(host: String? = nil, cuaApp: String? = nil) -> Catalog {
         var catalog = Catalog()
         var components = [Component]()
-        for group in ["computer-use", "skydive", "chatgpt", "codex", "claude-desktop", "host"] {
+        // Keep the order of Bash discovery for the exact confirmation check.
+        for group in Catalog.automaticGroups + ["cua-app", "host"] {
             var args = ["--select", group + ":all"]
             if group == "host" {
                 guard let host else { continue }
                 args += ["--host-app", host]
             }
+            if group == "cua-app" {
+                guard let cuaApp else { continue }
+                args += ["--cua-app", cuaApp]
+            }
             do {
                 let output = try run(args)
-                if output.status == 3 { continue }
+                if (output.status == 0 || output.status == 3), !output.diagnostics.isEmpty {
+                    if group.hasPrefix("cua-") { catalog.cuaNotes.append(output.diagnostics) }
+                    else if output.status == 0 { catalog.warnings.append(output.diagnostics) }
+                }
+                if output.status == 3 {
+                    // A bare Cua command can be present without a resettable app.
+                    let standalone = group.hasPrefix("cua-") && !output.diagnostics.isEmpty
+                    catalog.disabled[group] = standalone ? .manualReview : .notFound
+                    continue
+                }
                 guard output.status == 0 else { throw EngineError(message: output.diagnostics) }
                 let items = try output.records(width: 4).map { row -> Component in
                     let tokens = row[3].split(separator: " ")
@@ -149,10 +197,20 @@ struct Engine {
                     }
                     return Component(group: group, id: row[1], path: row[2], services: services)
                 }
-                if !output.diagnostics.isEmpty { catalog.warnings.append(output.diagnostics) }
+                // The bundled CLI can point to the same app as the Spaces row.
+                // Show one set of controls per identity, including manual picks.
+                if (group == "cua-cli" || group == "cua-app"),
+                   let owner = components.first(where: { $0.id == items.first?.id }) {
+                    if group == "cua-cli" {
+                        catalog.disabled[group] = .sharedWith(owner.name)
+                    } else {
+                        catalog.disabled[group] = .unavailable("\(owner.name) already covers this bundle ID. Use its permissions above.")
+                    }
+                    continue
+                }
                 components += items
             } catch {
-                catalog.unavailable[group] = error.localizedDescription
+                catalog.disabled[group] = .unavailable(error.localizedDescription)
             }
         }
         catalog.plan = Plan(components: components)

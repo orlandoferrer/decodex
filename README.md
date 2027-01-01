@@ -17,7 +17,11 @@ Decodex clears saved macOS permission decisions for the apps and permissions you
 | Skydive and SkydiveHelper | Yes | Accessibility, Screen Recording, Automation, Microphone |
 | Main ChatGPT and Codex apps | No | Accessibility, Screen Recording, Automation |
 | Claude Desktop | No | Accessibility, Screen Recording |
-| Claude Code CLI host (explicit choice) | No | Accessibility, Screen Recording |
+| Cua Driver | No | Accessibility, Screen Recording, Automation |
+| Cua Spaces, including its bundled driver and CLI | No | Accessibility, Screen Recording, Automation |
+| Standalone Cua Spacesd | No | Accessibility, Screen Recording |
+| Other Cua app (explicit choice) | No | Accessibility, Screen Recording, Automation where supported |
+| Shared CLI host for Claude Code or Cua (explicit choice) | No | Accessibility, Screen Recording |
 
 **A reset clears both allow and deny decisions.** macOS may ask again the next time an app requests access. Decodex cannot permanently block requests. It uses macOS `tccutil reset` for each permission and bundle ID without editing the privacy database directly.
 
@@ -40,15 +44,27 @@ For subsequent launches, double-click `build/Decodex.app` in Finder or copy it t
 
 ### Reset after a session
 
-1. Finish active sessions. Open Decodex as your normal user. Nothing is checked at launch. The scan finds installed components. It cannot tell which permissions are granted or denied.
-2. Check an agent to select its supported permissions, or expand the row with the arrow and choose individual permissions. A dash means some permissions are selected. Missing apps are grayed out. Each selection covers all listed helpers for that agent.
-3. **Select usual resets** replaces the selection with all available Computer Use and Skydive permissions. **Clear All** starts over. The circular arrow clears the selection and rescans.
+1. Finish active sessions and open Decodex as your normal user. It runs a read-only `--diagnose` scan for each supported app at launch. **Scan complete** shows how many options are available. Nothing is selected or reset. The scan finds installed components and cannot tell which permissions are granted or denied.
+2. Missing apps stay visible with a gray checkbox and **Not found**. **Unavailable** means Decodex couldn’t verify the app. Check an available agent to select all its supported permissions, or expand the row to choose individual permissions. A dash means some permissions are selected. Each selection covers all listed helpers for that agent.
+3. **Select usual resets** selects only Computer Use and Skydive. **Select Cua only** selects only automatically discovered Cua apps. Both shortcuts stay visible and are disabled when there are no matching apps. A manual Cua app or shared host requires an individual selection. **Clear All** starts over. The circular arrow clears the selection and rescans after you install or remove an app.
 4. Choose **Review Reset…** to inspect the exact components, paths, and permissions. Choose **Cancel** to edit your selections or **Reset Permissions** to confirm once. Scanning and reviewing leave permissions unchanged.
 5. Review [the results](#reading-the-results). **Show Details** includes reported outcomes. A missing result after an interruption means the attempt may already have run.
 
 ### Claude and shared hosts
 
-**Claude Desktop** targets the main app only. Resetting its permissions can affect Quick Entry and Quick Write. For **Claude Code CLI**, choose the terminal or IDE that received permission in macOS, then check the permissions to reset. Decodex never guesses the host. **This resets the selected permissions for every tool sharing that app.** There is no Claude-only reset for a shared terminal. See [Anthropic’s CLI guidance](https://code.claude.com/docs/en/computer-use).
+**Claude Desktop** targets the main app only. Resetting its permissions can affect Quick Entry and Quick Write. For **Claude Code CLI** or **Cua**, use **Shared CLI host → Choose App…** only if macOS lists your terminal or IDE as the permission owner. Decodex never guesses the host. **This resets the selected permissions for every tool sharing that app.** See [Anthropic’s CLI guidance](https://code.claude.com/docs/en/computer-use).
+
+### Cua Driver and the cua CLI
+
+The **Cua** section opens expanded even when no Cua apps are found. For the usual `cua-driver` install, select **Cua Driver**. Close clients using the driver and stop its daemon with `cua-driver stop` before resetting, as described in [Cua’s reset instructions](https://cua.ai/docs/cua-driver/guides/troubleshoot). Decodex never starts or stops Cua. All clients sharing that driver are affected.
+
+The separate [`cua` CLI](https://cua.ai/docs/cua-cli/quickstart) can use different backends. Check **System Settings → Privacy & Security** to see which app macOS lists.
+
+- **Cua Spaces** covers the [driver](https://github.com/trycua/cua/blob/main/apps/cua-spaces-macos/Sources/CuaSpacesMac/DriverLauncher.swift) and [host service](https://github.com/trycua/cua/blob/main/apps/cua-spaces-macos/Sources/CuaSpacesMac/ServiceLauncher.swift) it launches. When the CLI row says **Included with Cua Spaces**, select permissions on the Cua Spaces row.
+- **Standalone Cua Spacesd** covers a separately installed service app. Use **Other Cua app → Choose App…** for a moved installation or another Cua app with a `com.trycua.*` bundle ID.
+- **Review in System Settings** means Decodex found a command without a verified app for a [bundle-specific reset](https://developer.apple.com/documentation/xcode/resetting-access-to-protected-resources-in-macos). If macOS lists only the executable, review that entry manually. Decodex does not change permissions inside remote computers or virtual machines, sign you out of Cua, or stop running sessions.
+
+**Local Network** is separate. If Cua Spaces has access, review **System Settings → Privacy & Security → Local Network**. On macOS 27.2 or later, [Apple documents removing the entry with the minus button](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy). Decodex leaves this setting unchanged.
 
 ## Command line
 
@@ -70,6 +86,7 @@ Review the list, then enter `y` or `yes` to proceed. Press Enter to cancel. Runn
 | --- | --- |
 | `--select AGENT:PERMISSION` | Replace the defaults with exactly the requested selections. Repeat to combine choices. |
 | `--host-app PATH` | Supply one shared terminal or IDE app for `--select host:…`. |
+| `--cua-app PATH` | Supply one Cua app for `--select cua-app:…`. |
 | `--diagnose` | Preview the selected components without a prompt or reset. |
 | `--include-main-apps` | Add main ChatGPT and Codex apps in standard locations. |
 | `--app PATH` | Use a specific Computer Use installation. Skydive discovery stays enabled. |
@@ -80,7 +97,7 @@ Review the list, then enter `y` or `yes` to proceed. Press Enter to cancel. Runn
 
 ### Select individual permissions
 
-Agents are `computer-use`, `skydive`, `chatgpt`, `codex`, `claude-desktop`, and `host`. Use `accessibility`, `screen-recording`, `automation`, `microphone`, or `all` (all supported permissions for that agent). See the [scope table](#what-gets-reset) for valid combinations.
+Agents are `computer-use`, `skydive`, `chatgpt`, `codex`, `claude-desktop`, `cua-driver`, `cua-spaces`, `cua-spacesd`, `cua-cli`, `cua-app`, and `host`. Use `accessibility`, `screen-recording`, `automation`, `microphone`, or `all` (all supported permissions for that agent). See the [scope table](#what-gets-reset) for valid combinations.
 
 ```bash
 bash decodex.sh --select skydive:microphone
@@ -90,6 +107,27 @@ bash decodex.sh --select host:accessibility --host-app /System/Applications/Util
 ```
 
 Add `--diagnose` to preview any selection. Missing explicit agents, unsupported combinations, or mixing `--select` with `--app`, `--main-app`, `--skydive-app`, or `--include-main-apps` stops the run. Without `--select`, the CLI still includes Automation and defaults to Computer Use and Skydive.
+
+### Reset Cua permissions
+
+Use `cua:all` to select the installed Cua Driver, Cua Spaces, standalone Spacesd and supported app containing `cua`. Missing optional components are skipped. This shortcut never selects a shared host or sweeps up unrelated apps. The first command previews, and the second asks for confirmation.
+
+```bash
+bash decodex.sh --select cua:all --diagnose
+bash decodex.sh --select cua:all
+```
+
+For a narrower scope, pick the matching command. Remove `--diagnose` when ready.
+
+```bash
+bash decodex.sh --select cua-driver:all --diagnose
+bash decodex.sh --select cua-driver:accessibility --select cua-spaces:screen-recording --diagnose
+bash decodex.sh --select cua-cli:all --diagnose
+bash decodex.sh --select cua-spacesd:all --diagnose
+bash decodex.sh --select cua-app:all --cua-app "/path/to/CuaDriver.app" --diagnose
+```
+
+`cua-cli` selects the enclosing Cua app, so the chosen permissions apply to the whole app. A standalone `cua` command alone cannot satisfy this selection. See [Cua Driver and the cua CLI](#cua-driver-and-the-cua-cli) for other permission owners.
 
 ### Existing CLI options
 
